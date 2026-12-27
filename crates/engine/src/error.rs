@@ -54,6 +54,32 @@ pub enum GlassError {
     /// Persisted data is inconsistent.
     #[error("corrupt database: {0}")]
     CorruptPage(String),
+    /// The write-ahead log cannot be written or interpreted.
+    #[error("corrupt write-ahead log: {0}")]
+    WalCorrupt(String),
+    /// The operation is not allowed while a transaction is open.
+    #[error("a transaction is already active")]
+    ActiveTransaction,
+    /// The operation needs an open transaction.
+    #[error("no transaction is active")]
+    NoActiveTransaction,
+    /// A fault armed on the [`FaultInjector`](crate::FaultInjector) fired.
+    #[error("simulated crash: {0}")]
+    SimulatedCrash(String),
+    /// A dirty page was about to reach storage before its WAL frame.
+    #[error(
+        "WAL rule violation: page {page_id} has LSN {page_lsn}, \
+         but the log is synced only up to {synced_lsn}"
+    )]
+    WalRuleViolation {
+        page_id: PageId,
+        page_lsn: u64,
+        synced_lsn: u64,
+    },
+    /// An earlier failure left the in-memory state unreliable. Reopen the
+    /// database to run recovery.
+    #[error("database must be reopened: {0}")]
+    Poisoned(String),
 }
 
 impl From<std::io::Error> for GlassError {

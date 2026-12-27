@@ -25,8 +25,9 @@
 //! the minimum (the root may hold a single key).
 //!
 //! # Atomicity
-//! There is no WAL yet: a split or merge touches several pages, so an I/O
-//! error or crash in the middle of one can leave the tree inconsistent.
+//! A split or merge touches several pages, so calling these operations on a
+//! bare pool is not atomic. [`Database`](crate::Database) runs them on a
+//! private overlay and makes the result durable through the WAL.
 
 mod invariants;
 mod node;

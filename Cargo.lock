@@ -35,23 +35,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "glassdb-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glassdb-engine",
 ]
 
 [[package]]
 name = "glassdb-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "crc32fast",
  "rand",
  "thiserror",
 ]
 
 [[package]]
 name = "glassdb-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glassdb-engine",
  "wasm-bindgen",

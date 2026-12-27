@@ -1,14 +1,18 @@
 //! GlassDB storage engine.
 //!
 //! This crate is platform independent and must keep compiling for
-//! `wasm32-unknown-unknown`. All I/O goes through [`StorageBackend`].
+//! `wasm32-unknown-unknown`. All I/O goes through [`StorageBackend`] and
+//! [`WalBackend`]. [`Database`] is the transactional entry point.
 
 pub mod btree;
 pub mod buffer_pool;
 pub mod config;
+pub mod db;
 pub mod error;
+mod overlay;
 pub mod pager;
 pub mod storage;
+pub mod wal;
 
 pub use btree::{
     assert_tree_invariants, read_node, tree_stats, BTree, InternalNode, LeafNode, Node, TreeStats,
@@ -16,6 +20,7 @@ pub use btree::{
 };
 pub use buffer_pool::{BufferPool, BufferPoolMetrics, FrameInfo};
 pub use config::DbConfig;
+pub use db::Database;
 pub use error::{GlassError, Result};
 pub use pager::{
     DatabaseHeader, Pager, FORMAT_VERSION, MAGIC, PAGE_TYPE_FREE, PAGE_TYPE_INTERNAL,
@@ -24,6 +29,12 @@ pub use pager::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileBackend;
 pub use storage::{MemoryBackend, PageData, PageId, StorageBackend, PAGE_SIZE};
+#[cfg(not(target_arch = "wasm32"))]
+pub use wal::FileWalBackend;
+pub use wal::{
+    FaultInjector, FaultPoint, FrameError, MemoryWalBackend, RecoveryReport, TailDamage,
+    WalBackend, WalEntrySummary, WalFrame, WalManager, WalRecordType, WalScan,
+};
 
 /// Returns the version of the engine, as declared in its Cargo manifest.
 pub fn engine_version() -> &'static str {

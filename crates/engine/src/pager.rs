@@ -6,10 +6,11 @@
 //! is LIFO.
 //!
 //! # Crash behaviour
-//! There is no WAL yet, so multi-page operations are not atomic. Writes are
-//! ordered so that a failed write between two steps leaks a page instead of
-//! linking a live page into the freelist. Without `sync` the backend may
-//! still reorder them on a real power loss.
+//! A [`Pager`] on its own does not make multi-page operations atomic. Writes
+//! are ordered so that a failed write between two steps leaks a page instead
+//! of linking a live page into the freelist. Atomicity and durability come
+//! from [`Database`](crate::Database), which logs every page image to the WAL
+//! before it reaches this layer.
 
 use crate::config::DbConfig;
 use crate::error::{GlassError, Result};
@@ -32,6 +33,25 @@ fn read_array<const N: usize>(page: &PageData, offset: usize) -> [u8; N] {
     let mut bytes = [0; N];
     bytes.copy_from_slice(&page[offset..offset + N]);
     bytes
+}
+
+/// Writes and syncs page 0 of an empty storage.
+pub(crate) fn initialize_storage<S: StorageBackend>(
+    storage: &mut S,
+    config: &DbConfig,
+) -> Result<DatabaseHeader> {
+    let header = DatabaseHeader {
+        root_page_id: 0,
+        page_count: 1,
+        freelist_head: 0,
+        max_keys_per_node: config.max_keys_per_node,
+        last_checkpoint_lsn: 0,
+    };
+    let mut page = [0; PAGE_SIZE];
+    header.encode_into(&mut page);
+    storage.write_page(0, &page)?;
+    storage.sync()?;
+    Ok(header)
 }
 
 fn write_bytes(page: &mut PageData, offset: usize, bytes: &[u8]) {
@@ -106,22 +126,13 @@ impl<S: StorageBackend> Pager<S> {
     pub fn open(mut storage: S, config: &DbConfig) -> Result<Self> {
         config.validate()?;
         let storage_pages = storage.page_count();
-        let mut page = [0; PAGE_SIZE];
 
         if storage_pages == 0 {
-            let header = DatabaseHeader {
-                root_page_id: 0,
-                page_count: 1,
-                freelist_head: 0,
-                max_keys_per_node: config.max_keys_per_node,
-                last_checkpoint_lsn: 0,
-            };
-            header.encode_into(&mut page);
-            storage.write_page(0, &page)?;
-            storage.sync()?;
+            let header = initialize_storage(&mut storage, config)?;
             return Ok(Self { storage, header });
         }
 
+        let mut page = [0; PAGE_SIZE];
         storage.read_page(0, &mut page)?;
         let mut header = DatabaseHeader::decode(&page)?;
         if header.page_count == 0 || header.page_count > storage_pages {
@@ -149,6 +160,18 @@ impl<S: StorageBackend> Pager<S> {
         Ok(pager)
     }
 
+    /// Wraps a storage whose page 0 is already known to match `header`.
+    pub(crate) fn attach(storage: S, header: DatabaseHeader) -> Self {
+        Self { storage, header }
+    }
+
+    /// Adopts a committed header in memory only. Page 0 reaches storage with
+    /// the next [`Self::flush_header`], so that until a checkpoint the file
+    /// never depends on a commit record that could still turn out torn.
+    pub(crate) fn adopt_header(&mut self, header: DatabaseHeader) {
+        self.header = header;
+    }
+
     fn check_bounds(&self, page_id: PageId) -> Result<()> {
         if page_id < self.header.page_count {
             Ok(())
@@ -174,6 +197,12 @@ impl<S: StorageBackend> Pager<S> {
             return Err(GlassError::HeaderPageAccess);
         }
         self.check_bounds(page_id)?;
+        // Pages of committed transactions are written back in any order, so
+        // the storage may have to grow first. Resizing before writing keeps
+        // the file a whole number of pages.
+        if page_id >= self.storage.page_count() {
+            self.storage.truncate(page_id.saturating_add(1))?;
+        }
         self.storage.write_page(page_id, data)
     }
 

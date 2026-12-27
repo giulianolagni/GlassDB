@@ -9,7 +9,10 @@
 //! * Recency is updated by `fetch_page`, `fetch_page_mut` and `new_page`, not
 //!   by unpinning or flushing.
 //! * Writing through [`BufferPool::pager_mut`] bypasses the cache.
-//! * There is no WAL yet, so dirty pages are written straight to storage.
+//! * WAL rule: a frame carries the LSN of the log record that produced it and
+//!   is written back only once the log is synced up to that LSN. Pages changed
+//!   directly through the pool have LSN `0` and are not covered by the WAL;
+//!   use [`Database`](crate::Database) for durable, atomic changes.
 
 use crate::error::{GlassError, Result};
 use crate::pager::Pager;
@@ -35,6 +38,8 @@ pub struct FrameInfo {
     pub dirty: bool,
     /// Number of outstanding pins.
     pub pin_count: u32,
+    /// LSN of the WAL record that produced this content, `0` if none.
+    pub page_lsn: u64,
 }
 
 #[derive(Debug)]
@@ -52,6 +57,10 @@ pub struct BufferPool<S: StorageBackend> {
     frames: Vec<Frame>,
     clock: u64,
     metrics: BufferPoolMetrics,
+    /// Highest LSN known to be durable in the WAL.
+    synced_lsn: u64,
+    /// Highest page LSN written back to storage.
+    flushed_lsn: u64,
 }
 
 impl<S: StorageBackend> BufferPool<S> {
@@ -68,6 +77,8 @@ impl<S: StorageBackend> BufferPool<S> {
             frames: Vec::new(),
             clock: 0,
             metrics: BufferPoolMetrics::default(),
+            synced_lsn: 0,
+            flushed_lsn: 0,
         })
     }
 
@@ -91,8 +102,16 @@ impl<S: StorageBackend> BufferPool<S> {
     fn write_back(&mut self, index: usize) -> Result<()> {
         let frame = &mut self.frames[index];
         if frame.info.dirty {
+            if frame.info.page_lsn > self.synced_lsn {
+                return Err(GlassError::WalRuleViolation {
+                    page_id: frame.info.page_id,
+                    page_lsn: frame.info.page_lsn,
+                    synced_lsn: self.synced_lsn,
+                });
+            }
             self.pager.write_page(frame.info.page_id, &frame.data)?;
             frame.info.dirty = false;
+            self.flushed_lsn = self.flushed_lsn.max(frame.info.page_lsn);
         }
         Ok(())
     }
@@ -125,6 +144,7 @@ impl<S: StorageBackend> BufferPool<S> {
                 page_id,
                 dirty,
                 pin_count: 1,
+                page_lsn: 0,
             },
             last_used,
             data: Box::new(data),
@@ -225,6 +245,53 @@ impl<S: StorageBackend> BufferPool<S> {
     pub fn sync(&mut self) -> Result<()> {
         self.flush_all()?;
         self.pager.sync()
+    }
+
+    /// Installs a committed page image as a dirty, unpinned frame without
+    /// reading storage. `lsn` is that of its `PAGE_WRITE` record.
+    pub(crate) fn apply_committed(
+        &mut self,
+        page_id: PageId,
+        data: &PageData,
+        lsn: u64,
+    ) -> Result<()> {
+        if page_id == 0 {
+            return Err(GlassError::HeaderPageAccess);
+        }
+        let index = match self.position(page_id) {
+            Some(index) => {
+                let last_used = self.tick();
+                let frame = &mut self.frames[index];
+                frame.data.copy_from_slice(data);
+                frame.last_used = last_used;
+                index
+            }
+            None => {
+                self.make_room()?;
+                let index = self.insert(page_id, *data, true);
+                self.frames[index].info.pin_count = 0;
+                index
+            }
+        };
+        let info = &mut self.frames[index].info;
+        info.dirty = true;
+        info.page_lsn = lsn;
+        Ok(())
+    }
+
+    /// Records that the WAL is durable up to `lsn`.
+    pub(crate) fn set_synced_lsn(&mut self, lsn: u64) {
+        self.synced_lsn = lsn;
+    }
+
+    /// Highest LSN known to be durable in the WAL.
+    pub fn synced_lsn(&self) -> u64 {
+        self.synced_lsn
+    }
+
+    /// Highest page LSN written back to storage.
+    pub fn flushed_lsn(&self) -> u64 {
+        self.flushed_lsn
     }
 
     /// Current counters.
@@ -491,6 +558,33 @@ mod tests {
         let (reused, data) = pool.new_page().unwrap();
         assert_eq!(reused, id);
         assert_eq!(*data, [0; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn dirty_page_waits_for_its_wal_record_to_be_synced() {
+        let mut pool = pool(1, 2);
+        pool.set_synced_lsn(4);
+        pool.apply_committed(1, &[7; PAGE_SIZE], 5).unwrap();
+        assert!(matches!(
+            pool.flush_page(1),
+            Err(GlassError::WalRuleViolation {
+                page_id: 1,
+                page_lsn: 5,
+                synced_lsn: 4
+            })
+        ));
+        // Eviction is refused for the same reason and keeps the frame.
+        assert!(matches!(
+            pool.fetch_page(2),
+            Err(GlassError::WalRuleViolation { .. })
+        ));
+        assert_eq!(resident(&pool), [1]);
+        assert_eq!(pool.pager_mut().read_page(1).unwrap(), [0; PAGE_SIZE]);
+
+        pool.set_synced_lsn(5);
+        touch(&mut pool, 2);
+        assert_eq!(pool.pager_mut().read_page(1).unwrap(), [7; PAGE_SIZE]);
+        assert_eq!(pool.flushed_lsn(), 5);
     }
 
     #[test]
