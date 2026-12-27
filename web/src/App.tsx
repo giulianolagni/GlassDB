@@ -1,98 +1,309 @@
-import { useEffect, useState } from "react";
-import init, { engine_version, ping } from "@wasm";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BTreeVisualizer } from "./components/BTreeVisualizer";
+import { SqlConsole, type HistoryEntry, type StatementOutcome } from "./components/SqlConsole";
+import { TimeTravelBar } from "./components/TimeTravelBar";
+import { highlightsAt, toTimeline, treeAt, type StatementTrace } from "./lib/replay";
+import { locateError, splitSql } from "./lib/splitSql";
+import { errorText, glassDb } from "./lib/wasmClient";
+import type { DbStateSnapshot } from "./types/glassdb";
 
-type EngineStatus =
+type Engine =
   | { kind: "loading" }
-  | { kind: "connected"; version: string; pong: string }
+  | { kind: "ready"; version: string }
   | { kind: "error"; message: string };
 
-let enginePromise: Promise<void> | undefined;
-
-/** Instantiates the WASM module once, even if the component mounts twice. */
-function loadEngine(): Promise<void> {
-  enginePromise ??= init().then(() => undefined);
-  return enginePromise;
+/** Uma rodada do console: tudo o que o time-travel percorre. */
+interface Run {
+  id: number;
+  traces: StatementTrace[];
+  outcomes: StatementOutcome[];
+  skipped: number;
 }
 
-const INDICATOR: Record<EngineStatus["kind"], { label: string; dot: string }> = {
-  loading: { label: "carregando WASM", dot: "bg-amber-400" },
-  connected: { label: "conectado", dot: "bg-emerald-400" },
-  error: { label: "falha", dot: "bg-red-400" },
-};
+const EMPTY_RUN: Run = { id: 0, traces: [], outcomes: [], skipped: 0 };
+/** Limite do B+Tree (`MAX_INTERNAL_KEYS`). */
+const MAX_KEYS_LIMIT = 339;
+const HISTORY_LIMIT = 50;
 
 export function App() {
-  const [status, setStatus] = useState<EngineStatus>({ kind: "loading" });
+  const [engine, setEngine] = useState<Engine>({ kind: "loading" });
+  const [state, setState] = useState<DbStateSnapshot | null>(null);
+  const [sql, setSql] = useState("");
+  const [run, setRun] = useState<Run>(EMPTY_RUN);
+  const [step, setStep] = useState(0);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [maxKeys, setMaxKeys] = useState("3");
+  const [poolSize, setPoolSize] = useState("6");
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [selectedPage, setSelectedPage] = useState<number | null>(null);
 
   useEffect(() => {
     let active = true;
-
-    loadEngine()
+    glassDb
+      .createDb()
       .then(() => {
-        if (active) {
-          setStatus({
-            kind: "connected",
-            version: engine_version(),
-            pong: ping(),
-          });
-        }
+        if (!active) return;
+        setState(glassDb.inspectState());
+        setEngine({ kind: "ready", version: glassDb.getVersion() });
       })
       .catch((error: unknown) => {
-        if (active) {
-          setStatus({
-            kind: "error",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
+        if (active) setEngine({ kind: "error", message: errorText(error) });
       });
-
     return () => {
       active = false;
     };
   }, []);
 
-  const indicator = INDICATOR[status.kind];
+  const execute = useCallback(
+    (source: string) => {
+      if (!state) return;
+      const statements = splitSql(source);
+      if (statements.length === 0) return;
 
-  return (
-    <main className="flex min-h-screen items-center justify-center p-6">
-      <section className="w-full max-w-md rounded-lg border border-neutral-800 bg-neutral-900">
-        <header className="border-b border-neutral-800 px-5 py-4">
-          <h1 className="text-lg font-semibold tracking-tight">GlassDB</h1>
-          <p className="text-sm text-neutral-400">Raio-X do motor de banco de dados</p>
-        </header>
+      const traces: StatementTrace[] = [];
+      const outcomes: StatementOutcome[] = [];
+      let latest = state;
+      let ok = true;
+      const started = performance.now();
+      for (const statement of statements) {
+        const text = statement.sql.trim();
+        try {
+          const response = glassDb.execute(statement.sql);
+          traces.push({ sql: text, events: response.events, before: latest, after: response.state });
+          const parsed = response.events.find((event) => event.type === "QueryParsed");
+          outcomes.push({ ...response, sql: text, command: parsed?.command ?? "", error: null });
+          latest = response.state;
+        } catch (error) {
+          ok = false;
+          const message = locateError(errorText(error), statement);
+          outcomes.push({
+            sql: text,
+            command: "",
+            columns: [],
+            rows: [],
+            rows_affected: 0,
+            message: "",
+            error: message,
+          });
+          // Uma falha também pode ter escrito no log.
+          try {
+            latest = glassDb.inspectState();
+          } catch {
+            // O erro original, já registrado, é o que importa.
+          }
+          break;
+        }
+      }
+      const ms = performance.now() - started;
+      const events = traces.reduce((sum, trace) => sum + trace.events.length, 0);
 
-        <dl className="divide-y divide-neutral-800 font-mono text-sm">
-          <Row term="status">
-            <span role="status" className="inline-flex items-center gap-2">
-              <span aria-hidden="true" className={`size-2 rounded-full ${indicator.dot}`} />
-              {indicator.label}
-            </span>
-          </Row>
-          {status.kind === "connected" && (
-            <>
-              <Row term="engine_version()">v{status.version}</Row>
-              <Row term="ping()">{status.pong}</Row>
-            </>
-          )}
-        </dl>
+      setState(latest);
+      setRun((previous) => ({
+        id: previous.id + 1,
+        traces,
+        outcomes,
+        skipped: statements.length - outcomes.length,
+      }));
+      // Começa no resultado final; Play ou Reset voltam ao início.
+      setStep(Math.max(0, events - 1));
+      setHistory((previous) =>
+        [{ id: (previous[0]?.id ?? 0) + 1, sql: source, ok, ms, events }, ...previous].slice(
+          0,
+          HISTORY_LIMIT,
+        ),
+      );
+    },
+    [state],
+  );
 
-        {status.kind === "error" && (
-          <p
-            role="alert"
-            className="border-t border-neutral-800 px-5 py-4 font-mono text-sm break-words text-red-300"
-          >
-            {status.message}
+  const keys = Number(maxKeys);
+  const pool = Number(poolSize);
+  const keysValid = Number.isInteger(keys) && keys >= 2 && keys <= MAX_KEYS_LIMIT;
+  const poolValid = Number.isInteger(pool) && pool >= 1 && pool <= 1024;
+
+  const reset = () => {
+    try {
+      const response = glassDb.reset({ max_keys_per_node: keys, buffer_pool_capacity: pool });
+      setState(response.state);
+      setRun((previous) => ({ ...EMPTY_RUN, id: previous.id + 1 }));
+      setStep(0);
+      setSelectedPage(null);
+      setResetError(null);
+    } catch (error) {
+      setResetError(errorText(error));
+    }
+  };
+
+  const timeline = useMemo(() => toTimeline(run.traces), [run.traces]);
+  const current = timeline[step];
+  const trace = current ? run.traces[current.statement] : undefined;
+  const shown = trace && current ? treeAt(trace, current.local) : state;
+  const highlights = useMemo(
+    () => (trace && current ? highlightsAt(trace, current.local) : null),
+    [trace, current],
+  );
+
+  if (engine.kind !== "ready" || !state || !shown) {
+    return (
+      <main className="flex min-h-screen items-center justify-center p-6">
+        {engine.kind === "error" ? (
+          <div role="alert" className="max-w-md rounded-lg border border-red-500/40 bg-panel p-5">
+            <h1 className="font-semibold text-red-300">Não foi possível carregar o motor WASM</h1>
+            <p className="mt-2 font-mono text-xs break-words text-slate-400">{engine.message}</p>
+            <button className="btn mt-4" onClick={() => location.reload()}>
+              Recarregar
+            </button>
+          </div>
+        ) : (
+          <p role="status" className="font-mono text-sm text-slate-400">
+            Carregando WASM…
           </p>
         )}
-      </section>
-    </main>
-  );
-}
+      </main>
+    );
+  }
 
-function Row({ term, children }: { term: string; children: React.ReactNode }) {
+  const status = state.crashed
+    ? { text: "CRASHED", tone: "border-red-500/50 text-red-300" }
+    : state.active_tx_id !== null
+      ? { text: "TX ATIVA", tone: "border-amber-500/50 text-amber-300" }
+      : { text: "ONLINE", tone: "border-emerald-500/50 text-emerald-300" };
+
+  const maxKey =
+    state.tree.nodes.filter((node) => node.node_type === "LEAF").at(-1)?.keys.at(-1) ?? null;
+  const metrics: [string, number][] = [
+    ["profundidade", state.tree.depth],
+    ["nós", state.tree.node_count],
+    ["páginas alocadas", state.header.page_count],
+    ["hits", state.buffer_pool.hits],
+    ["misses", state.buffer_pool.misses],
+    ["último LSN", state.wal.next_lsn - 1],
+  ];
+
   return (
-    <div className="flex justify-between gap-4 px-5 py-3">
-      <dt className="text-neutral-400">{term}</dt>
-      <dd>{children}</dd>
+    <div className="mx-auto max-w-[110rem] p-3">
+      <header className="panel mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+        <h1 className="text-base font-semibold tracking-tight">GlassDB X-Ray</h1>
+        <span className="font-mono text-xs text-slate-500" data-testid="engine-version">
+          v{engine.version}
+        </span>
+        <span role="status" className={`rounded border px-2 py-0.5 font-mono text-xs ${status.tone}`}>
+          {status.text}
+        </span>
+        <form
+          className="ml-auto flex flex-wrap items-center gap-2 text-xs text-slate-400"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (keysValid && poolValid) reset();
+          }}
+          noValidate
+        >
+          <label className="flex items-center gap-1">
+            max_keys
+            <input
+              type="number"
+              className="field w-20 font-mono"
+              min={2}
+              max={MAX_KEYS_LIMIT}
+              value={maxKeys}
+              aria-invalid={!keysValid}
+              onChange={(e) => setMaxKeys(e.target.value)}
+            />
+          </label>
+          <label className="flex items-center gap-1">
+            pool_size
+            <input
+              type="number"
+              className="field w-20 font-mono"
+              min={1}
+              max={1024}
+              value={poolSize}
+              aria-invalid={!poolValid}
+              onChange={(e) => setPoolSize(e.target.value)}
+            />
+          </label>
+          <button
+            className="btn"
+            aria-label="Reset do banco de dados"
+            title="Apaga o banco e aplica a configuração"
+            disabled={!keysValid || !poolValid}
+          >
+            Reset
+          </button>
+        </form>
+        {(!keysValid || !poolValid || resetError) && (
+          <p role="alert" className="w-full text-right text-xs text-red-300">
+            {resetError ?? `max_keys: inteiro de 2 a ${MAX_KEYS_LIMIT}; pool_size: inteiro de 1 a 1024.`}
+          </p>
+        )}
+      </header>
+
+      <main className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_28rem]">
+        <div className="min-w-0 space-y-3">
+          <dl className="panel grid grid-cols-3 gap-2 px-4 py-2 sm:grid-cols-6">
+            {metrics.map(([name, value]) => (
+              <div key={name}>
+                <dt className="text-[11px] text-slate-500">{name}</dt>
+                <dd className="font-mono text-sm">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <section className="panel" aria-label="B+Tree">
+            <h2 className="panel-title">B+Tree viva</h2>
+            {shown.crashed && (
+              <p className="px-3 pt-2 text-xs text-amber-300">
+                Banco em crash: esta é a árvore gravada no disco, possivelmente desatualizada.
+              </p>
+            )}
+            <BTreeVisualizer
+              tree={shown.tree}
+              highlights={highlights}
+              selectedPage={selectedPage}
+              emptyText={
+                current && state.tree.nodes.length > 0
+                  ? "Neste passo a árvore ainda está vazia."
+                  : "Árvore vazia — execute CREATE TABLE e INSERT ou clique em um atalho SQL"
+              }
+              onSelectPage={setSelectedPage}
+            />
+            {selectedPage !== null && (
+              <p className="border-t border-line px-3 py-1.5 font-mono text-xs text-slate-400">
+                Página #{selectedPage} selecionada
+              </p>
+            )}
+          </section>
+          <section className="panel" aria-label="Time-Travel">
+            <h2 className="panel-title">Time-Travel</h2>
+            <TimeTravelBar
+              runId={run.id}
+              traces={run.traces}
+              timeline={timeline}
+              step={step}
+              onStep={setStep}
+              note={
+                run.outcomes.some((outcome) => outcome.error !== null)
+                  ? "O comando que falhou não entra na linha do tempo: o WASM não devolve eventos de erros."
+                  : null
+              }
+            />
+          </section>
+        </div>
+
+        <section className="panel min-w-0 self-start" aria-label="Console SQL">
+          <h2 className="panel-title">Console SQL</h2>
+          <SqlConsole
+            sql={sql}
+            onChange={setSql}
+            onRun={execute}
+            disabled={state.crashed}
+            outcomes={run.outcomes}
+            skipped={run.skipped}
+            history={history}
+            schema={state.schema}
+            maxKey={maxKey}
+          />
+        </section>
+      </main>
     </div>
   );
 }
