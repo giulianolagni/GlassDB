@@ -3,12 +3,17 @@
 //! This crate is platform independent and must keep compiling for
 //! `wasm32-unknown-unknown`. All I/O goes through [`StorageBackend`].
 
+pub mod btree;
 pub mod buffer_pool;
 pub mod config;
 pub mod error;
 pub mod pager;
 pub mod storage;
 
+pub use btree::{
+    assert_tree_invariants, read_node, tree_stats, BTree, InternalNode, LeafNode, Node, TreeStats,
+    MAX_INTERNAL_KEYS, MAX_VALUE_LEN, NODE_HEADER_SIZE,
+};
 pub use buffer_pool::{BufferPool, BufferPoolMetrics, FrameInfo};
 pub use config::DbConfig;
 pub use error::{GlassError, Result};

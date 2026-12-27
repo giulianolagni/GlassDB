@@ -45,6 +45,12 @@ pub enum GlassError {
     /// A configuration value is outside its accepted range.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    /// A value cannot fit in a leaf even on its own.
+    #[error("value of {len} bytes is too large: a page holds at most {max}")]
+    EntryTooLarge { len: usize, max: usize },
+    /// A node was serialized with more content than a page holds.
+    #[error("node of {size} bytes does not fit in a page")]
+    NodeOverflow { size: usize },
     /// Persisted data is inconsistent.
     #[error("corrupt database: {0}")]
     CorruptPage(String),

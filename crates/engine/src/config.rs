@@ -1,5 +1,6 @@
 //! Engine configuration.
 
+use crate::btree::MAX_INTERNAL_KEYS;
 use crate::error::{GlassError, Result};
 
 /// Tunables accepted when opening a database.
@@ -9,7 +10,9 @@ use crate::error::{GlassError, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbConfig {
     /// Maximum keys per B+Tree node (at least 2). Persisted in page 0 when the
-    /// database is created; on reopen the persisted value wins.
+    /// database is created; on reopen the persisted value wins. The B+Tree
+    /// caps it at [`MAX_INTERNAL_KEYS`] and also splits nodes that would
+    /// exceed 4096 bytes.
     pub max_keys_per_node: u32,
     /// Number of frames in the buffer pool (at least 1).
     pub buffer_pool_capacity: usize,
@@ -42,11 +45,10 @@ impl DbConfig {
 }
 
 impl Default for DbConfig {
-    /// Native mode. The real per-page key capacity depends on the B+Tree cell
-    /// layout, which does not exist yet, so 128 is a provisional value.
+    /// Native mode: as many keys as an internal page can hold.
     fn default() -> Self {
         Self {
-            max_keys_per_node: 128,
+            max_keys_per_node: MAX_INTERNAL_KEYS as u32,
             buffer_pool_capacity: 64,
         }
     }
