@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/engine", "crates/cli", "crates/wasm"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+authors = ["GlassDB Contributors"]
+
+[workspace.dependencies]
+glassdb-engine = { path = "crates/engine", version = "0.0.1" }
+wasm-bindgen = "0.2"

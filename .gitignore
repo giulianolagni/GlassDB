@@ -1,0 +1,25 @@
+# Rust
+/target
+target/
+
+# Node / web
+node_modules/
+web/node_modules/
+web/dist/
+
+# wasm-pack
+crates/wasm/pkg/
+pkg/
+
+# Temporary database files
+*.db
+*.wal
+*.db-wal
+
+# Test reports
+playwright-report/
+test-results/
+
+# OS
+.DS_Store
+Thumbs.db
