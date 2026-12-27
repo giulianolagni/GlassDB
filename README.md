@@ -98,4 +98,5 @@ npm run test:e2e
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): binary formats, write path, recovery and telemetry.
+- [CHANGELOG.md](CHANGELOG.md): changes per version.
 - [LICENSE](LICENSE): MIT.
