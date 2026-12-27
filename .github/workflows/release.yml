@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build CLI
+        run: cargo build --release --locked -p glassdb-cli --target ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        env:
+          PACKAGE: glassdb-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+        run: |
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/glassdb" LICENSE README.md dist/
+          tar -czf "$PACKAGE" -C dist glassdb LICENSE README.md
+          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PACKAGE: glassdb-${{ github.ref_name }}-${{ matrix.target }}.zip
+        run: |
+          Compress-Archive -Path "target/${{ matrix.target }}/release/glassdb.exe", LICENSE, README.md -DestinationPath $env:PACKAGE
+          $hash = (Get-FileHash -Algorithm SHA256 $env:PACKAGE).Hash.ToLowerInvariant()
+          # Same format as `sha256sum`, so `sha256sum -c` accepts it.
+          Set-Content -Path "$env:PACKAGE.sha256" -Value "$hash  $env:PACKAGE`n" -NoNewline -Encoding ascii
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: glassdb-${{ github.ref_name }}-*
+          if-no-files-found: error
+
+  publish:
+    # A single job creates the release, so the matrix legs cannot race on it.
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

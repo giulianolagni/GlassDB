@@ -42,7 +42,7 @@ const items = (from: number, to: number) =>
   Array.from({ length: to - from + 1 }, (_, i) => [String(from + i), `item ${from + i}`].join("\t"));
 
 test("carregamento inicial", async ({ page }) => {
-  await expect(page.getByTestId("engine-version")).toHaveText("v0.8.0");
+  await expect(page.getByTestId("engine-version")).toHaveText("v1.0.0");
   await expect(page.getByTestId("btree-empty")).toContainText("Árvore vazia");
   await expect(page.getByTestId("wal-timeline-panel")).toContainText("Nenhum frame no log.");
   await expect(page.getByTestId("btn-recover")).toBeDisabled();
