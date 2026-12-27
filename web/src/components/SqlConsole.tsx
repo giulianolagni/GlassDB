@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type { Int64, SqlValue, TableSchema } from "../types/glassdb";
 
 export interface StatementOutcome {
@@ -62,6 +63,12 @@ function shortcuts(schema: TableSchema | null, maxKey: Int64 | null): [string, s
 
 export function SqlConsole(props: Props) {
   const { sql, onChange, onRun, disabled, outcomes, skipped, history, schema, maxKey } = props;
+  const results = useRef<HTMLDivElement>(null);
+  // Um SELECT no fim de um script longo ficaria escondido abaixo dos demais resultados.
+  useEffect(() => {
+    const box = results.current;
+    if (box && outcomes.at(-1)?.columns.length) box.scrollTop = box.scrollHeight;
+  }, [outcomes]);
   const run = () => {
     if (!disabled && sql.trim()) onRun(sql);
   };
@@ -101,7 +108,7 @@ export function SqlConsole(props: Props) {
       </div>
 
       {outcomes.length > 0 && (
-        <div className="max-h-96 space-y-2 overflow-auto" data-testid="sql-results">
+        <div ref={results} className="max-h-96 space-y-2 overflow-auto" data-testid="sql-results">
           {outcomes.map((outcome, index) => (
             <Outcome key={index} outcome={outcome} />
           ))}

@@ -3,12 +3,14 @@ import { BTreeVisualizer } from "./components/BTreeVisualizer";
 import { BufferPoolPanel } from "./components/BufferPoolPanel";
 import { DiskPageMap } from "./components/DiskPageMap";
 import { HexInspectorModal } from "./components/HexInspectorModal";
+import { PresetsBar, type Preset } from "./components/PresetsBar";
 import { SqlConsole, type HistoryEntry, type StatementOutcome } from "./components/SqlConsole";
 import { TimeTravelBar } from "./components/TimeTravelBar";
+import { WalTimelinePanel } from "./components/WalTimelinePanel";
 import { highlightsAt, toTimeline, treeAt, type StatementTrace } from "./lib/replay";
 import { locateError, splitSql } from "./lib/splitSql";
 import { errorText, glassDb } from "./lib/wasmClient";
-import type { DbStateSnapshot, PageSource } from "./types/glassdb";
+import type { DbStateSnapshot, PageSource, RecoveryReport, TraceEvent } from "./types/glassdb";
 
 type Engine =
   | { kind: "loading" }
@@ -28,6 +30,53 @@ const EMPTY_RUN: Run = { id: 0, traces: [], outcomes: [], skipped: 0 };
 const MAX_KEYS_LIMIT = 339;
 const HISTORY_LIMIT = 50;
 
+/** Executa os comandos em sequência, a partir de `before`; para no primeiro erro. */
+function runScript(source: string, before: DbStateSnapshot) {
+  const statements = splitSql(source);
+  const traces: StatementTrace[] = [];
+  const outcomes: StatementOutcome[] = [];
+  let latest = before;
+  let ok = true;
+  const started = performance.now();
+  for (const statement of statements) {
+    const text = statement.sql.trim();
+    try {
+      const response = glassDb.execute(statement.sql);
+      traces.push({ sql: text, events: response.events, before: latest, after: response.state });
+      const parsed = response.events.find((event) => event.type === "QueryParsed");
+      outcomes.push({ ...response, sql: text, command: parsed?.command ?? "", error: null });
+      latest = response.state;
+    } catch (error) {
+      ok = false;
+      const message = locateError(errorText(error), statement);
+      outcomes.push({
+        sql: text,
+        command: "",
+        columns: [],
+        rows: [],
+        rows_affected: 0,
+        message: "",
+        error: message,
+      });
+      // Uma falha também pode ter escrito no log.
+      try {
+        latest = glassDb.inspectState();
+      } catch {
+        // O erro original, já registrado, é o que importa.
+      }
+      break;
+    }
+  }
+  const ms = performance.now() - started;
+  const skipped = statements.length - outcomes.length;
+  return { traces, outcomes, skipped, latest, ok, ms };
+}
+
+const countEvents = (traces: StatementTrace[]) =>
+  traces.reduce((sum, trace) => sum + trace.events.length, 0);
+
+const pageList = (ids: number[]) => ids.map((id) => `#${id}`).join(", ") || "nenhuma";
+
 export function App() {
   const [engine, setEngine] = useState<Engine>({ kind: "loading" });
   const [state, setState] = useState<DbStateSnapshot | null>(null);
@@ -38,6 +87,8 @@ export function App() {
   const [maxKeys, setMaxKeys] = useState("3");
   const [poolSize, setPoolSize] = useState("6");
   const [resetError, setResetError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [report, setReport] = useState<RecoveryReport | null>(null);
   const [selectedPage, setSelectedPage] = useState<number | null>(null);
   const [inspector, setInspector] = useState<{ pageId: number; source: PageSource } | null>(null);
 
@@ -58,66 +109,29 @@ export function App() {
     };
   }, []);
 
+  /** Publica uma rodada; `latest` é o snapshot que fica na tela. */
+  const publish = useCallback((next: Omit<Run, "id">, latest: DbStateSnapshot) => {
+    setState(latest);
+    setRun((previous) => ({ ...next, id: previous.id + 1 }));
+    // Começa no resultado final; Play ou Reset voltam ao início.
+    setStep(Math.max(0, countEvents(next.traces) - 1));
+    setActionError(null);
+  }, []);
+
+  const remember = useCallback((sql: string, ok: boolean, ms: number, events: number) => {
+    setHistory((previous) =>
+      [{ id: (previous[0]?.id ?? 0) + 1, sql, ok, ms, events }, ...previous].slice(0, HISTORY_LIMIT),
+    );
+  }, []);
+
   const execute = useCallback(
     (source: string) => {
-      if (!state) return;
-      const statements = splitSql(source);
-      if (statements.length === 0) return;
-
-      const traces: StatementTrace[] = [];
-      const outcomes: StatementOutcome[] = [];
-      let latest = state;
-      let ok = true;
-      const started = performance.now();
-      for (const statement of statements) {
-        const text = statement.sql.trim();
-        try {
-          const response = glassDb.execute(statement.sql);
-          traces.push({ sql: text, events: response.events, before: latest, after: response.state });
-          const parsed = response.events.find((event) => event.type === "QueryParsed");
-          outcomes.push({ ...response, sql: text, command: parsed?.command ?? "", error: null });
-          latest = response.state;
-        } catch (error) {
-          ok = false;
-          const message = locateError(errorText(error), statement);
-          outcomes.push({
-            sql: text,
-            command: "",
-            columns: [],
-            rows: [],
-            rows_affected: 0,
-            message: "",
-            error: message,
-          });
-          // Uma falha também pode ter escrito no log.
-          try {
-            latest = glassDb.inspectState();
-          } catch {
-            // O erro original, já registrado, é o que importa.
-          }
-          break;
-        }
-      }
-      const ms = performance.now() - started;
-      const events = traces.reduce((sum, trace) => sum + trace.events.length, 0);
-
-      setState(latest);
-      setRun((previous) => ({
-        id: previous.id + 1,
-        traces,
-        outcomes,
-        skipped: statements.length - outcomes.length,
-      }));
-      // Começa no resultado final; Play ou Reset voltam ao início.
-      setStep(Math.max(0, events - 1));
-      setHistory((previous) =>
-        [{ id: (previous[0]?.id ?? 0) + 1, sql: source, ok, ms, events }, ...previous].slice(
-          0,
-          HISTORY_LIMIT,
-        ),
-      );
+      if (!state || splitSql(source).length === 0) return;
+      const result = runScript(source, state);
+      publish(result, result.latest);
+      remember(source, result.ok, result.ms, countEvents(result.traces));
     },
-    [state],
+    [state, publish, remember],
   );
 
   const keys = Number(maxKeys);
@@ -125,20 +139,73 @@ export function App() {
   const keysValid = Number.isInteger(keys) && keys >= 2 && keys <= MAX_KEYS_LIMIT;
   const poolValid = Number.isInteger(pool) && pool >= 1 && pool <= 1024;
 
-  const reset = () => {
+  /** Apaga o banco e a rodada em tela. `null` se o motor recusar a configuração. */
+  const resetDb = (maxKeysPerNode: number, capacity: number): DbStateSnapshot | null => {
     try {
-      const response = glassDb.reset({ max_keys_per_node: keys, buffer_pool_capacity: pool });
-      setState(response.state);
-      setRun((previous) => ({ ...EMPTY_RUN, id: previous.id + 1 }));
-      setStep(0);
+      const response = glassDb.reset({
+        max_keys_per_node: maxKeysPerNode,
+        buffer_pool_capacity: capacity,
+      });
+      publish(EMPTY_RUN, response.state);
+      setReport(null);
       setSelectedPage(null);
       setInspector((open) =>
         open && response.state.disk.pages.some((page) => page.page_id === open.pageId) ? open : null,
       );
       setResetError(null);
+      return response.state;
     } catch (error) {
       setResetError(errorText(error));
+      return null;
     }
+  };
+
+  /** Queda de energia real; `previous` são os comandos que a antecederam na mesma rodada. */
+  const crash = (before: DbStateSnapshot, previous: Omit<Run, "id">) => {
+    try {
+      const response = glassDb.simulateCrash();
+      const trace = {
+        sql: "Queda de energia",
+        events: response.events,
+        before,
+        after: response.state,
+      };
+      publish({ ...previous, traces: [...previous.traces, trace] }, response.state);
+      setReport(null);
+    } catch (error) {
+      setActionError(errorText(error));
+    }
+  };
+
+  const recover = () => {
+    if (!state) return;
+    try {
+      const response = glassDb.recover();
+      const trace = {
+        sql: "Recovery via WAL",
+        events: response.events,
+        before: state,
+        after: response.state,
+      };
+      publish({ ...EMPTY_RUN, traces: [trace] }, response.state);
+      setReport(response.report);
+    } catch (error) {
+      setActionError(errorText(error));
+    }
+  };
+
+  const runPreset = (preset: Preset) => {
+    const { max_keys_per_node, buffer_pool_capacity } = preset.config;
+    const fresh = resetDb(max_keys_per_node, buffer_pool_capacity);
+    if (!fresh) return;
+    setMaxKeys(String(max_keys_per_node));
+    setPoolSize(String(buffer_pool_capacity));
+    setInspector(null);
+    setSql(preset.script);
+    const result = runScript(preset.script, fresh);
+    publish(result, result.latest);
+    remember(preset.script, result.ok, result.ms, countEvents(result.traces));
+    if (preset.crash && result.ok) crash(result.latest, result);
   };
 
   const inspect = useCallback((pageId: number, source: PageSource) => {
@@ -183,6 +250,9 @@ export function App() {
       : { text: "ONLINE", tone: "border-emerald-500/50 text-emerald-300" };
 
   const historical = shown !== state;
+  const lostPages = run.traces
+    .flatMap<TraceEvent>((entry) => entry.events)
+    .find((entry) => entry.type === "CrashSimulated")?.lost_dirty_pages;
   // Um nó fora da RAM abre no disco: a cópia em RAM seria só zeros.
   const inspectNode = (pageId: number) => {
     const inRam = state.disk.pages.some((page) => page.page_id === pageId && page.in_ram);
@@ -222,14 +292,48 @@ export function App() {
         <span className="font-mono text-xs text-slate-500" data-testid="engine-version">
           v{engine.version}
         </span>
-        <span role="status" className={`rounded border px-2 py-0.5 font-mono text-xs ${status.tone}`}>
+        <span
+          role="status"
+          data-testid="db-status"
+          className={`rounded border px-2 py-0.5 font-mono text-xs ${status.tone}`}
+        >
           {status.text}
         </span>
+        <div className="flex flex-wrap gap-2 text-xs" role="group" aria-label="Durabilidade">
+          <button
+            type="button"
+            className="btn font-mono"
+            data-testid="btn-checkpoint"
+            title="Grava as páginas no arquivo e esvazia o WAL"
+            disabled={state.crashed || state.active_tx_id !== null}
+            onClick={() => execute("CHECKPOINT;")}
+          >
+            CHECKPOINT
+          </button>
+          <button
+            type="button"
+            className="btn border-red-500/60 text-red-300"
+            data-testid="btn-simulate-crash"
+            disabled={state.crashed}
+            onClick={() => crash(state, EMPTY_RUN)}
+          >
+            Puxar da Tomada (Simular Crash)
+          </button>
+          <button
+            type="button"
+            className={`btn ${state.crashed ? "border-emerald-500/70 text-emerald-300" : ""}`}
+            data-testid="btn-recover"
+            disabled={!state.crashed}
+            onClick={recover}
+          >
+            Religar e Recuperar via WAL
+          </button>
+        </div>
         <form
           className="ml-auto flex flex-wrap items-center gap-2 text-xs text-slate-400"
           onSubmit={(e) => {
             e.preventDefault();
-            if (keysValid && poolValid) reset();
+            if (keysValid && poolValid) resetDb(keys, pool);
           }}
           noValidate
         >
@@ -271,7 +375,53 @@ export function App() {
             {resetError ?? `max_keys: inteiro de 2 a ${MAX_KEYS_LIMIT}; pool_size: inteiro de 1 a 1024.`}
           </p>
         )}
+        {actionError && (
+          <p role="alert" className="w-full text-xs text-red-300">
+            {actionError}
+          </p>
+        )}
       </header>
+
+      <PresetsBar onRun={runPreset} />
+
+      {state.crashed && (
+        <div
+          role="alert"
+          data-testid="crash-banner"
+          className="mb-3 rounded-lg border border-red-500/50 bg-red-950/30 px-4 py-3 text-sm"
+        >
+          <p className="font-semibold text-red-300">Queda de energia: a RAM foi apagada.</p>
+          <ul className="mt-1 space-y-0.5 text-xs text-slate-300">
+            <li>
+              Páginas modificadas que só existiam na memória (perdidas):{" "}
+              <span className="font-mono text-red-200">{pageList(lostPages ?? [])}</span>
+            </li>
+            <li>
+              Disco congelado no estado antigo: {state.tree.node_count} nó(s) na árvore gravada,
+              último checkpoint no LSN {state.disk.last_checkpoint_lsn}.
+            </li>
+            <li>
+              WAL intacto: {state.wal.size_bytes} bytes, durável até o LSN {state.wal.last_synced_lsn}.
+              Use <strong>Religar e Recuperar via WAL</strong>.
+            </li>
+          </ul>
+        </div>
+      )}
+
+      {report && (
+        <div
+          role="status"
+          data-testid="recovery-report"
+          className="mb-3 rounded-lg border border-emerald-500/40 bg-panel px-4 py-3"
+        >
+          <p className="text-sm text-emerald-300">Recovery concluído</p>
+          <p className="mt-1 font-mono text-xs break-words text-slate-300">
+            replayed_txs: [{report.replayed_txs.join(", ")}] · replayed_pages: {report.replayed_pages} ·
+            discarded_txs: [{report.discarded_txs.join(", ")}] · truncated_bytes:{" "}
+            {report.truncated_bytes}
+          </p>
+        </div>
+      )}
 
       <main className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_28rem]">
         <div className="min-w-0 space-y-3">
@@ -287,7 +437,9 @@ export function App() {
             <h2 className="panel-title">B+Tree viva</h2>
             {shown.crashed && (
               <p className="px-3 pt-2 text-xs text-amber-300">
-                Banco em crash: esta é a árvore gravada no disco, possivelmente desatualizada.
+                {state.crashed
+                  ? "Banco em crash: esta é a árvore gravada no disco, possivelmente desatualizada."
+                  : "Passo anterior ao fim do recovery: esta é a árvore que estava no disco antes dele."}
               </p>
             )}
             <BTreeVisualizer
@@ -295,9 +447,13 @@ export function App() {
               highlights={highlights}
               selectedPage={selectedPage}
               emptyText={
-                current && state.tree.nodes.length > 0
-                  ? "Neste passo a árvore ainda está vazia."
-                  : "Árvore vazia — execute CREATE TABLE e INSERT ou clique em um atalho SQL"
+                shown.crashed
+                  ? state.crashed
+                    ? "A árvore gravada no disco está vazia. O que foi confirmado está no WAL: religue para recuperar."
+                    : "Neste passo o recovery ainda está reaplicando o WAL; antes dele, a árvore no disco estava vazia."
+                  : current && state.tree.nodes.length > 0
+                    ? "Neste passo a árvore ainda está vazia."
+                    : "Árvore vazia — execute CREATE TABLE e INSERT ou clique em um atalho SQL"
               }
               onSelectPage={inspectNode}
             />
@@ -322,6 +478,7 @@ export function App() {
               }
             />
           </section>
+          <WalTimelinePanel wal={state.wal} event={event} historical={historical} />
           <div className="grid gap-3 xl:grid-cols-2">
             <BufferPoolPanel
               pool={poolView}

@@ -62,7 +62,9 @@ export function BufferPoolPanel({ pool, event, historical, onSelectPage }: Props
           {metrics.map(([name, value]) => (
             <div key={name}>
               <dt className="text-[11px] text-slate-500">{name}</dt>
-              <dd className="font-mono text-sm">{value}</dd>
+              <dd className="font-mono text-sm" data-testid={`pool-${name.replace(" ", "-")}`}>
+                {value}
+              </dd>
             </div>
           ))}
         </dl>

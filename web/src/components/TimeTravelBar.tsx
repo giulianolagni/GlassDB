@@ -96,6 +96,7 @@ export function TimeTravelBar({ runId, traces, timeline, step, onStep, note }: P
             <button
               key={index}
               tabIndex={-1}
+              data-event={item.event.type}
               onClick={() => go(index)}
               className={`min-w-0 flex-1 ${explainEvent(item.event).mark} ${index <= step ? "" : "opacity-25"}`}
             />

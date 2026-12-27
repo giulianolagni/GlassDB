@@ -17,5 +17,5 @@
       "@wasm": ["../crates/wasm/pkg/glassdb_wasm.d.ts"]
     }
   },
-  "include": ["src", "vite.config.ts", "../crates/wasm/pkg/glassdb_wasm.d.ts"]
+  "include": ["src", "vite.config.ts", "playwright.config.ts", "e2e", "../crates/wasm/pkg/glassdb_wasm.d.ts"]
 }

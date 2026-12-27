@@ -144,14 +144,19 @@ export function BTreeVisualizer({ tree, highlights, selectedPage, emptyText, onS
           {layout.nodes.map((from) => {
             const to = layout.byId.get(from.node.next_leaf_page_id);
             if (from.node.node_type !== "LEAF" || !to) return null;
+            const onPath =
+              highlights?.visited.has(from.node.page_id) && highlights.visited.has(to.node.page_id);
             return (
               <line
                 key={`next-${from.node.page_id}`}
+                data-testid="leaf-link"
+                data-on-path={onPath ?? false}
                 x1={from.x + from.width}
                 y1={from.y + KEY_ROW_Y + KEY_ROW_HEIGHT / 2}
                 x2={to.x}
                 y2={to.y + KEY_ROW_Y + KEY_ROW_HEIGHT / 2}
-                className="stroke-cyan-600"
+                className={onPath ? "stroke-emerald-400" : "stroke-cyan-600"}
+                strokeWidth={onPath ? 2 : 1}
                 strokeDasharray="4 3"
                 markerEnd="url(#next-leaf)"
               />
