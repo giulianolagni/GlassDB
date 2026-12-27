@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BTreeVisualizer } from "./components/BTreeVisualizer";
+import { BufferPoolPanel } from "./components/BufferPoolPanel";
+import { DiskPageMap } from "./components/DiskPageMap";
+import { HexInspectorModal } from "./components/HexInspectorModal";
 import { SqlConsole, type HistoryEntry, type StatementOutcome } from "./components/SqlConsole";
 import { TimeTravelBar } from "./components/TimeTravelBar";
 import { highlightsAt, toTimeline, treeAt, type StatementTrace } from "./lib/replay";
 import { locateError, splitSql } from "./lib/splitSql";
 import { errorText, glassDb } from "./lib/wasmClient";
-import type { DbStateSnapshot } from "./types/glassdb";
+import type { DbStateSnapshot, PageSource } from "./types/glassdb";
 
 type Engine =
   | { kind: "loading" }
@@ -36,6 +39,7 @@ export function App() {
   const [poolSize, setPoolSize] = useState("6");
   const [resetError, setResetError] = useState<string | null>(null);
   const [selectedPage, setSelectedPage] = useState<number | null>(null);
+  const [inspector, setInspector] = useState<{ pageId: number; source: PageSource } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -128,11 +132,20 @@ export function App() {
       setRun((previous) => ({ ...EMPTY_RUN, id: previous.id + 1 }));
       setStep(0);
       setSelectedPage(null);
+      setInspector((open) =>
+        open && response.state.disk.pages.some((page) => page.page_id === open.pageId) ? open : null,
+      );
       setResetError(null);
     } catch (error) {
       setResetError(errorText(error));
     }
   };
+
+  const inspect = useCallback((pageId: number, source: PageSource) => {
+    setSelectedPage(pageId);
+    setInspector({ pageId, source });
+  }, []);
+  const closeInspector = useCallback(() => setInspector(null), []);
 
   const timeline = useMemo(() => toTimeline(run.traces), [run.traces]);
   const current = timeline[step];
@@ -168,6 +181,28 @@ export function App() {
     : state.active_tx_id !== null
       ? { text: "TX ATIVA", tone: "border-amber-500/50 text-amber-300" }
       : { text: "ONLINE", tone: "border-emerald-500/50 text-emerald-300" };
+
+  const historical = shown !== state;
+  // Um nó fora da RAM abre no disco: a cópia em RAM seria só zeros.
+  const inspectNode = (pageId: number) => {
+    const inRam = state.disk.pages.some((page) => page.page_id === pageId && page.in_ram);
+    inspect(pageId, inRam ? "ram" : "disk");
+  };
+
+  // Uma falta só aparece nos frames "depois" do comando, e um despejo só nos de
+  // "antes": o painel usa o snapshot real que contém o frame do passo.
+  const event = current?.event ?? null;
+  let poolView = shown.buffer_pool;
+  if (
+    trace &&
+    (event?.type === "BufferHit" || event?.type === "BufferMiss" || event?.type === "BufferEvict")
+  ) {
+    const pageId = event.page_id;
+    poolView =
+      [shown, trace.before, trace.after].find((snapshot) =>
+        snapshot.buffer_pool.frames.some((frame) => frame.page_id === pageId),
+      )?.buffer_pool ?? poolView;
+  }
 
   const maxKey =
     state.tree.nodes.filter((node) => node.node_type === "LEAF").at(-1)?.keys.at(-1) ?? null;
@@ -264,7 +299,7 @@ export function App() {
                   ? "Neste passo a árvore ainda está vazia."
                   : "Árvore vazia — execute CREATE TABLE e INSERT ou clique em um atalho SQL"
               }
-              onSelectPage={setSelectedPage}
+              onSelectPage={inspectNode}
             />
             {selectedPage !== null && (
               <p className="border-t border-line px-3 py-1.5 font-mono text-xs text-slate-400">
@@ -287,6 +322,19 @@ export function App() {
               }
             />
           </section>
+          <div className="grid gap-3 xl:grid-cols-2">
+            <BufferPoolPanel
+              pool={poolView}
+              event={event}
+              historical={poolView !== state.buffer_pool}
+              onSelectPage={(pageId) => inspect(pageId, "ram")}
+            />
+            <DiskPageMap
+              disk={shown.disk}
+              historical={historical}
+              onSelectPage={(pageId) => inspect(pageId, "disk")}
+            />
+          </div>
         </div>
 
         <section className="panel min-w-0 self-start" aria-label="Console SQL">
@@ -304,6 +352,16 @@ export function App() {
           />
         </section>
       </main>
+      {inspector && (
+        <HexInspectorModal
+          pageId={inspector.pageId}
+          source={inspector.source}
+          state={state}
+          historical={historical}
+          onChange={inspect}
+          onClose={closeInspector}
+        />
+      )}
     </div>
   );
 }
