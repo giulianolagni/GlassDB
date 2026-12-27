@@ -6,12 +6,16 @@
 
 pub mod btree;
 pub mod buffer_pool;
+pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod inspect;
 mod overlay;
 pub mod pager;
+pub mod sql;
 pub mod storage;
+pub mod trace;
 pub mod wal;
 
 pub use btree::{
@@ -19,16 +23,24 @@ pub use btree::{
     MAX_INTERNAL_KEYS, MAX_VALUE_LEN, NODE_HEADER_SIZE,
 };
 pub use buffer_pool::{BufferPool, BufferPoolMetrics, FrameInfo};
+pub use catalog::{ColumnDef, ColumnType, SqlValue, TableSchema, Value};
 pub use config::DbConfig;
 pub use db::Database;
 pub use error::{GlassError, Result};
+pub use inspect::{
+    BufferPoolSnapshot, ByteRegion, DbStateSnapshot, DiskPageSnapshot, DiskSnapshot, FrameSnapshot,
+    HeaderSnapshot, LeafEntryPreview, PageHexInspection, PageSource, TreeNodeSnapshot,
+    TreeSnapshot, WalSnapshot,
+};
 pub use pager::{
     DatabaseHeader, Pager, FORMAT_VERSION, MAGIC, PAGE_TYPE_FREE, PAGE_TYPE_INTERNAL,
     PAGE_TYPE_LEAF,
 };
+pub use sql::{Position, QueryResult};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FileBackend;
 pub use storage::{MemoryBackend, PageData, PageId, StorageBackend, PAGE_SIZE};
+pub use trace::{TraceCollector, TraceEvent};
 #[cfg(not(target_arch = "wasm32"))]
 pub use wal::FileWalBackend;
 pub use wal::{

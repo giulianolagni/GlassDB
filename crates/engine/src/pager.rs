@@ -12,6 +12,7 @@
 //! from [`Database`](crate::Database), which logs every page image to the WAL
 //! before it reaches this layer.
 
+use crate::catalog::TableSchema;
 use crate::config::DbConfig;
 use crate::error::{GlassError, Result};
 use crate::storage::{PageData, PageId, StorageBackend, PAGE_SIZE};
@@ -110,11 +111,23 @@ impl DatabaseHeader {
     }
 }
 
+/// Decodes the header and catalog stored in page 0.
+fn read_page_zero<S: StorageBackend>(
+    storage: &mut S,
+) -> Result<(DatabaseHeader, Option<TableSchema>)> {
+    let mut page = [0; PAGE_SIZE];
+    storage.read_page(0, &mut page)?;
+    let header = DatabaseHeader::decode(&page)?;
+    Ok((header, TableSchema::decode_from(&page)?))
+}
+
 /// Owns the storage and keeps page 0 consistent with it.
 #[derive(Debug)]
 pub struct Pager<S: StorageBackend> {
     storage: S,
     header: DatabaseHeader,
+    /// Committed table definition. `None` leaves `[36..4096]` of page 0 as is.
+    catalog: Option<TableSchema>,
 }
 
 impl<S: StorageBackend> Pager<S> {
@@ -125,16 +138,27 @@ impl<S: StorageBackend> Pager<S> {
     /// records (interrupted append), the storage count is adopted.
     pub fn open(mut storage: S, config: &DbConfig) -> Result<Self> {
         config.validate()?;
-        let storage_pages = storage.page_count();
 
-        if storage_pages == 0 {
+        if storage.page_count() == 0 {
             let header = initialize_storage(&mut storage, config)?;
-            return Ok(Self { storage, header });
+            return Ok(Self::attach(storage, header));
         }
 
-        let mut page = [0; PAGE_SIZE];
-        storage.read_page(0, &mut page)?;
-        let mut header = DatabaseHeader::decode(&page)?;
+        let (header, catalog) = read_page_zero(&mut storage)?;
+        let mut pager = Self {
+            storage,
+            header,
+            catalog,
+        };
+        pager.validate_and_repair()?;
+        Ok(pager)
+    }
+
+    /// Checks the header just read against the storage, adopting the storage
+    /// page count if an append was interrupted.
+    fn validate_and_repair(&mut self) -> Result<()> {
+        let storage_pages = self.storage.page_count();
+        let header = self.header;
         if header.page_count == 0 || header.page_count > storage_pages {
             return Err(GlassError::CorruptPage(format!(
                 "header records {} pages but storage holds {storage_pages}",
@@ -151,25 +175,48 @@ impl<S: StorageBackend> Pager<S> {
                 "header max_keys_per_node is below 2".to_owned(),
             ));
         }
-        let repair = header.page_count != storage_pages;
-        header.page_count = storage_pages;
-        let mut pager = Self { storage, header };
-        if repair {
-            pager.flush_header()?;
+        if header.page_count != storage_pages {
+            self.header.page_count = storage_pages;
+            self.flush_header()?;
         }
-        Ok(pager)
+        Ok(())
     }
 
-    /// Wraps a storage whose page 0 is already known to match `header`.
+    /// Replaces the in-memory header and catalog with what page 0 holds,
+    /// writing nothing.
+    pub(crate) fn reload_page_zero(&mut self) -> Result<()> {
+        (self.header, self.catalog) = read_page_zero(&mut self.storage)?;
+        Ok(())
+    }
+
+    /// [`Self::reload_page_zero`] with the checks of [`Self::open`].
+    pub(crate) fn reload(&mut self) -> Result<()> {
+        self.reload_page_zero()?;
+        self.validate_and_repair()
+    }
+
+    /// Wraps a storage whose page 0 is already known to match `header`. The
+    /// catalog area of page 0 is left untouched.
     pub(crate) fn attach(storage: S, header: DatabaseHeader) -> Self {
-        Self { storage, header }
+        Self {
+            storage,
+            header,
+            catalog: None,
+        }
     }
 
-    /// Adopts a committed header in memory only. Page 0 reaches storage with
-    /// the next [`Self::flush_header`], so that until a checkpoint the file
-    /// never depends on a commit record that could still turn out torn.
-    pub(crate) fn adopt_header(&mut self, header: DatabaseHeader) {
+    /// Adopts a committed header and catalog in memory only. Page 0 reaches
+    /// storage with the next [`Self::flush_header`], so that until a
+    /// checkpoint the file never depends on a commit record that could still
+    /// turn out torn.
+    pub(crate) fn adopt(&mut self, header: DatabaseHeader, catalog: Option<TableSchema>) {
         self.header = header;
+        self.catalog = catalog;
+    }
+
+    /// The committed table definition.
+    pub fn catalog(&self) -> Option<&TableSchema> {
+        self.catalog.as_ref()
     }
 
     fn check_bounds(&self, page_id: PageId) -> Result<()> {
@@ -269,6 +316,9 @@ impl<S: StorageBackend> Pager<S> {
         let mut page = [0; PAGE_SIZE];
         self.storage.read_page(0, &mut page)?;
         header.encode_into(&mut page);
+        if let Some(catalog) = &self.catalog {
+            catalog.encode_into(&mut page)?;
+        }
         self.storage.write_page(0, &page)?;
         self.header = header;
         Ok(())

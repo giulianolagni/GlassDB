@@ -16,6 +16,7 @@ use super::manager::WalManager;
 use crate::error::Result;
 use crate::pager::DatabaseHeader;
 use crate::storage::{PageData, PageId, StorageBackend, PAGE_SIZE};
+use crate::trace::TraceEvent;
 
 /// What recovery did while opening a database.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,6 +66,10 @@ pub(crate) fn recover<S: StorageBackend, W: WalBackend>(
     let checkpoint_lsn = read_header(storage)?.last_checkpoint_lsn;
 
     let scan = wal.read_frames()?;
+    wal.trace().record_with(|| TraceEvent::RecoveryStart {
+        wal_frames: scan.frames.len(),
+        last_checkpoint_lsn: checkpoint_lsn,
+    });
     let damaged = if scan.has_corrupt_tail() {
         let tail = wal.read_from(scan.valid_len)?;
         wal.truncate(scan.valid_len)?;
@@ -104,6 +109,11 @@ pub(crate) fn recover<S: StorageBackend, W: WalBackend>(
         page.copy_from_slice(&frame.payload);
         replay(storage, frame.page_id, &page)?;
         replayed_pages += 1;
+        wal.trace().record_with(|| TraceEvent::RecoveryReplay {
+            lsn: frame.lsn,
+            tx_id: frame.tx_id,
+            page_id: frame.page_id,
+        });
     }
     if replayed_pages > 0 {
         let page_count = read_header(storage)?.page_count;
@@ -123,13 +133,28 @@ pub(crate) fn recover<S: StorageBackend, W: WalBackend>(
         wal.remember_damaged(scan.valid_len, tail);
     }
 
+    let discarded_txs: Vec<u64> = seen
+        .into_iter()
+        .filter(|id| !committed.contains(id) || rolled_back.contains(id))
+        .collect();
+    for &tx_id in &discarded_txs {
+        let reason = if rolled_back.contains(&tx_id) {
+            "rolled back"
+        } else if damaged.is_some() {
+            "no valid COMMIT record: the log has a damaged tail"
+        } else {
+            "no COMMIT record in the log"
+        };
+        wal.trace().record_with(|| TraceEvent::RecoveryDiscard {
+            tx_id,
+            reason: reason.to_owned(),
+        });
+    }
+
     Ok(RecoveryReport {
         replayed_txs: to_replay.into_iter().collect(),
         replayed_pages,
-        discarded_txs: seen
-            .into_iter()
-            .filter(|id| !committed.contains(id) || rolled_back.contains(id))
-            .collect(),
+        discarded_txs,
         truncated_bytes: damaged.as_ref().map_or(0, Vec::len),
         corrupt_tail_detected: damaged.is_some(),
         last_lsn,

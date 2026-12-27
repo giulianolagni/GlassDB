@@ -17,6 +17,7 @@
 use crate::error::{GlassError, Result};
 use crate::pager::Pager;
 use crate::storage::{PageData, PageId, StorageBackend};
+use crate::trace::{TraceCollector, TraceEvent};
 
 /// Cache counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,6 +62,10 @@ pub struct BufferPool<S: StorageBackend> {
     synced_lsn: u64,
     /// Highest page LSN written back to storage.
     flushed_lsn: u64,
+    trace: TraceCollector,
+    /// Whether this pool reports its cache activity to `trace`. The private
+    /// pool of a transaction does not: only its node events matter.
+    cache_events: bool,
 }
 
 impl<S: StorageBackend> BufferPool<S> {
@@ -79,7 +84,42 @@ impl<S: StorageBackend> BufferPool<S> {
             metrics: BufferPoolMetrics::default(),
             synced_lsn: 0,
             flushed_lsn: 0,
+            trace: TraceCollector::new(),
+            cache_events: false,
         })
+    }
+
+    /// Connects the pool, and the tree running on it, to `trace`.
+    pub(crate) fn set_trace(&mut self, trace: TraceCollector, cache_events: bool) {
+        self.trace = trace;
+        self.cache_events = cache_events;
+    }
+
+    /// Where the tree running on this pool reports to.
+    pub(crate) fn trace(&self) -> &TraceCollector {
+        &self.trace
+    }
+
+    fn record(&self, make: impl FnOnce() -> TraceEvent) {
+        if self.cache_events {
+            self.trace.record_with(make);
+        }
+    }
+
+    /// Borrows a resident page without pinning it, counting a hit or changing
+    /// its recency. For inspection.
+    pub fn peek(&self, page_id: PageId) -> Option<&PageData> {
+        self.position(page_id)
+            .map(|index| &*self.frames[index].data)
+    }
+
+    /// Forgets every frame and counter, as a power failure would.
+    pub(crate) fn reset(&mut self) {
+        self.frames.clear();
+        self.clock = 0;
+        self.metrics = BufferPoolMetrics::default();
+        self.synced_lsn = 0;
+        self.flushed_lsn = 0;
     }
 
     fn position(&self, page_id: PageId) -> Option<usize> {
@@ -112,6 +152,11 @@ impl<S: StorageBackend> BufferPool<S> {
             self.pager.write_page(frame.info.page_id, &frame.data)?;
             frame.info.dirty = false;
             self.flushed_lsn = self.flushed_lsn.max(frame.info.page_lsn);
+            let page_id = frame.info.page_id;
+            self.record(|| TraceEvent::PageWrite {
+                page_id,
+                target: "disk".to_owned(),
+            });
         }
         Ok(())
     }
@@ -130,9 +175,11 @@ impl<S: StorageBackend> BufferPool<S> {
             .min_by_key(|(_, f)| f.last_used)
             .map(|(index, _)| index)
             .ok_or(GlassError::BufferPoolFull)?;
+        let FrameInfo { page_id, dirty, .. } = self.frames[victim].info;
         self.write_back(victim)?;
         self.frames.swap_remove(victim);
         self.metrics.evictions += 1;
+        self.record(|| TraceEvent::BufferEvict { page_id, dirty });
         Ok(())
     }
 
@@ -163,10 +210,16 @@ impl<S: StorageBackend> BufferPool<S> {
             frame.info.pin_count = frame.info.pin_count.saturating_add(1);
             frame.last_used = last_used;
             self.metrics.hits += 1;
+            self.record(|| TraceEvent::BufferHit { page_id });
             return Ok(index);
         }
         // Read before evicting so a failed read leaves the pool unchanged.
         let data = self.pager.read_page(page_id)?;
+        self.record(|| TraceEvent::BufferMiss { page_id });
+        self.record(|| TraceEvent::PageRead {
+            page_id,
+            source: "disk".to_owned(),
+        });
         self.make_room()?;
         self.metrics.misses += 1;
         Ok(self.insert(page_id, data, false))
@@ -276,6 +329,10 @@ impl<S: StorageBackend> BufferPool<S> {
         let info = &mut self.frames[index].info;
         info.dirty = true;
         info.page_lsn = lsn;
+        self.record(|| TraceEvent::PageWrite {
+            page_id,
+            target: "ram".to_owned(),
+        });
         Ok(())
     }
 
@@ -297,6 +354,11 @@ impl<S: StorageBackend> BufferPool<S> {
     /// Current counters.
     pub fn metrics(&self) -> BufferPoolMetrics {
         self.metrics
+    }
+
+    /// Number of frames the pool may hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Resident frames, from least to most recently used.

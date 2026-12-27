@@ -10,6 +10,7 @@ use super::{
 use crate::buffer_pool::BufferPool;
 use crate::error::{GlassError, Result};
 use crate::storage::{PageId, StorageBackend, PAGE_SIZE};
+use crate::trace::TraceEvent;
 
 /// Internal nodes walked from the root: `(page, index of the child taken)`.
 type Path = Vec<(PageId, usize)>;
@@ -28,6 +29,23 @@ fn limits<S: StorageBackend>(pool: &BufferPool<S>) -> Limits {
     }
 }
 
+const LEAF: &str = "LEAF";
+const INTERNAL: &str = "INTERNAL";
+
+fn visit_leaf<S: StorageBackend>(
+    pool: &BufferPool<S>,
+    page_id: PageId,
+    leaf: &LeafNode,
+    depth: usize,
+) {
+    pool.trace().record_with(|| TraceEvent::NodeVisit {
+        page_id,
+        node_type: LEAF.to_owned(),
+        keys: leaf.entries.iter().map(|(key, _)| *key).collect(),
+        depth,
+    });
+}
+
 /// Descends to the leaf responsible for `key`; `None` if the tree is empty.
 fn find_leaf<S: StorageBackend>(
     pool: &mut BufferPool<S>,
@@ -40,8 +58,17 @@ fn find_leaf<S: StorageBackend>(
     let mut path = Path::new();
     loop {
         match load(pool, page_id)? {
-            Node::Leaf(leaf) => return Ok(Some((path, page_id, leaf))),
+            Node::Leaf(leaf) => {
+                visit_leaf(pool, page_id, &leaf, path.len());
+                return Ok(Some((path, page_id, leaf)));
+            }
             Node::Internal(node) => {
+                pool.trace().record_with(|| TraceEvent::NodeVisit {
+                    page_id,
+                    node_type: INTERNAL.to_owned(),
+                    keys: node.keys.clone(),
+                    depth: path.len(),
+                });
                 if path.len() >= MAX_DEPTH {
                     return Err(too_deep());
                 }
@@ -121,6 +148,14 @@ fn split_leaf<S: StorageBackend>(
     separators.reverse();
     leaf.next_leaf = next_leaf;
     store(pool, leaf_id, &leaf.encode()?)?;
+    for &(promoted_key, new_page_id) in &separators {
+        pool.trace().record_with(|| TraceEvent::NodeSplit {
+            page_id: leaf_id,
+            new_page_id,
+            promoted_key,
+            node_type: LEAF.to_owned(),
+        });
+    }
 
     insert_into_parent(pool, path, leaf_id, separators, limits)
 }
@@ -160,6 +195,12 @@ fn insert_into_parent<S: StorageBackend>(
         for &child in &right.children {
             set_parent(pool, child, right_id)?;
         }
+        pool.trace().record_with(|| TraceEvent::NodeSplit {
+            page_id: parent_id,
+            new_page_id: right_id,
+            promoted_key: promoted,
+            node_type: INTERNAL.to_owned(),
+        });
         left_id = parent_id;
         separators = vec![(promoted, right_id)];
     }
@@ -196,7 +237,13 @@ fn merge_leaves<S: StorageBackend>(
     parent.keys.remove(separator);
     parent.children.remove(separator + 1);
     store(pool, parent_id, &parent.encode()?)?;
-    pool.free_page(right_id)
+    pool.free_page(right_id)?;
+    pool.trace().record_with(|| TraceEvent::NodeMerge {
+        left_page_id: left_id,
+        right_page_id: right_id,
+        node_type: LEAF.to_owned(),
+    });
+    Ok(())
 }
 
 /// Internal counterpart of [`merge_leaves`]: the separator comes down.
@@ -216,7 +263,13 @@ fn merge_internals<S: StorageBackend>(
     store(pool, left_id, &left.encode()?)?;
     parent.children.remove(separator + 1);
     store(pool, parent_id, &parent.encode()?)?;
-    pool.free_page(right_id)
+    pool.free_page(right_id)?;
+    pool.trace().record_with(|| TraceEvent::NodeMerge {
+        left_page_id: left_id,
+        right_page_id: right_id,
+        node_type: INTERNAL.to_owned(),
+    });
+    Ok(())
 }
 
 /// Fixes an underfull leaf that is child `index` of `parent_id`. Returns
@@ -455,7 +508,7 @@ impl BTree {
         if start > end {
             return Ok(found);
         }
-        let Some((_, _, mut leaf)) = find_leaf(pool, start)? else {
+        let Some((path, _, mut leaf)) = find_leaf(pool, start)? else {
             return Ok(found);
         };
         // A chain cannot visit more leaves than there are pages.
@@ -473,6 +526,7 @@ impl BTree {
                 return Ok(found);
             }
             leaf = load_leaf(pool, next_leaf)?;
+            visit_leaf(pool, next_leaf, &leaf, path.len());
         }
         Err(GlassError::CorruptPage(
             "leaf chain contains a cycle".to_owned(),

@@ -10,6 +10,8 @@
 //! then      crc32        u32, over every byte above
 //! ```
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{GlassError, Result};
 use crate::storage::{PageId, PAGE_SIZE};
 
@@ -21,7 +23,8 @@ pub const FRAME_CRC_SIZE: usize = 4;
 pub const MAX_PAYLOAD_LEN: usize = PAGE_SIZE;
 
 /// Kind of a WAL record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WalRecordType {
     /// A transaction started.
     Begin = 1,
@@ -36,6 +39,17 @@ pub enum WalRecordType {
 }
 
 impl WalRecordType {
+    /// Upper snake case name, as used in telemetry.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Begin => "BEGIN",
+            Self::PageWrite => "PAGE_WRITE",
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+            Self::Checkpoint => "CHECKPOINT",
+        }
+    }
+
     /// Parses the on-disk tag.
     pub fn from_u8(tag: u8) -> Option<Self> {
         match tag {

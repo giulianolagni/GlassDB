@@ -12,6 +12,7 @@ use crate::buffer_pool::BufferPool;
 use crate::error::{GlassError, Result};
 use crate::pager::{DatabaseHeader, Pager};
 use crate::storage::{PageData, PageId, StorageBackend, PAGE_SIZE};
+use crate::trace::TraceEvent;
 
 /// Page images not yet committed, page 0 excluded.
 pub(crate) type StagedPages = BTreeMap<PageId, Box<PageData>>;
@@ -50,6 +51,10 @@ impl<S: StorageBackend> StorageBackend for Overlay<'_, S> {
             .or_else(|| self.staged.get(&page_id))
         {
             buf.copy_from_slice(&page[..]);
+            self.base.trace().record_with(|| TraceEvent::PageRead {
+                page_id,
+                source: "tx".to_owned(),
+            });
         } else {
             // Through the pool: committed pages may not be in storage yet.
             buf.copy_from_slice(self.base.fetch_page(page_id)?);
@@ -99,6 +104,7 @@ pub(crate) fn run<S: StorageBackend, T>(
     capacity: usize,
     operation: impl FnOnce(&mut BufferPool<Overlay<'_, S>>) -> Result<T>,
 ) -> Result<T> {
+    let trace = base.trace().clone();
     let overlay = Overlay {
         base,
         staged,
@@ -107,6 +113,7 @@ pub(crate) fn run<S: StorageBackend, T>(
         page_count: header.page_count,
     };
     let mut pool = BufferPool::new(Pager::attach(overlay, *header), capacity)?;
+    pool.set_trace(trace, false);
     let output = operation(&mut pool)?;
     pool.flush_all()?;
     let pager = pool.into_pager();

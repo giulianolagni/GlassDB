@@ -1,5 +1,6 @@
 //! Error type shared by every engine module.
 
+use crate::sql::Position;
 use crate::storage::PageId;
 
 /// Every failure the engine can report.
@@ -76,10 +77,57 @@ pub enum GlassError {
         page_lsn: u64,
         synced_lsn: u64,
     },
-    /// An earlier failure left the in-memory state unreliable. Reopen the
-    /// database to run recovery.
-    #[error("database must be reopened: {0}")]
+    /// An earlier failure left the in-memory state unreliable. Call
+    /// [`Database::recover`](crate::Database::recover) or reopen the database.
+    #[error("database must be recovered or reopened: {0}")]
     Poisoned(String),
+    /// The statement is not valid SQL.
+    #[error("syntax error at {position}: {message} (found {token})")]
+    SyntaxError {
+        message: String,
+        position: Position,
+        token: String,
+    },
+    /// The database already has its table.
+    #[error("table '{0}' already exists (only one table per database is supported)")]
+    TableAlreadyExists(String),
+    /// The statement names a table that does not exist.
+    #[error("table '{0}' does not exist")]
+    TableNotFound(String),
+    /// The statement names a column that does not exist.
+    #[error("column '{column}' does not exist in table '{table}'")]
+    ColumnNotFound { table: String, column: String },
+    /// The table definition is not acceptable.
+    #[error("invalid schema: {0}")]
+    InvalidSchema(String),
+    /// The table definition does not fit in page 0.
+    #[error("catalog of {size} bytes is too large: page 0 holds at most {max}")]
+    CatalogTooLarge { size: usize, max: usize },
+    /// The number of values differs from the number of columns.
+    #[error("expected {expected} values, found {found}")]
+    ColumnCountMismatch { expected: usize, found: usize },
+    /// A value has the wrong type for its column.
+    #[error("column '{column}' is {expected}, found {found}")]
+    TypeMismatch {
+        column: String,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A row with this primary key is already stored.
+    #[error("duplicate primary key {0}")]
+    DuplicateKey(i64),
+    /// The statement is valid SQL that this engine cannot run.
+    #[error("unsupported statement: {0}")]
+    Unsupported(String),
+    /// The database lost its RAM and has not been recovered.
+    #[error("database has crashed: call recover() first")]
+    DatabaseCrashed,
+    /// A snapshot could not be turned into JSON.
+    #[error("serialization failed: {0}")]
+    Serialization(String),
+    /// Recovery was requested for a healthy database.
+    #[error("database has not crashed: there is nothing to recover")]
+    NotCrashed,
 }
 
 impl From<std::io::Error> for GlassError {

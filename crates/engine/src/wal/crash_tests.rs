@@ -111,7 +111,7 @@ fn verify<S: StorageBackend, W: WalBackend>(db: &mut Database<S, W>, oracle: &Or
 
 /// Power failure, then reopen.
 fn reboot(db: Db, config: DbConfig) -> Db {
-    let (storage, wal) = db.simulate_crash();
+    let (storage, wal) = db.into_backends();
     open(storage, wal, config)
 }
 
@@ -1722,7 +1722,7 @@ mod files {
         if committed {
             oracle.extend((21..=30).map(|k| (k, value(k))));
         }
-        drop(db.simulate_crash());
+        drop(db.into_backends());
         let mut db = files.open();
         verify(&mut db, &oracle);
         put(&mut db, &mut oracle, 99);

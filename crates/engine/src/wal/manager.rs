@@ -2,17 +2,20 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use super::backend::WalBackend;
 use super::frame::{self, FrameError, RawHeader, WalFrame, WalRecordType, FRAME_CRC_SIZE};
 use super::TailDamage;
 use crate::error::{GlassError, Result};
 use crate::storage::PageId;
+use crate::trace::{TraceCollector, TraceEvent};
 
 /// Number of frame summaries kept for inspection.
 pub const HISTORY_LIMIT: usize = 256;
 
 /// Metadata of one frame, kept in memory for inspection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalEntrySummary {
     /// Log sequence number.
     pub lsn: u64,
@@ -72,6 +75,7 @@ pub struct WalManager<W: WalBackend> {
     /// A failed append could not be undone: anything written after it would be
     /// unreachable by recovery.
     broken: bool,
+    trace: TraceCollector,
 }
 
 impl<W: WalBackend> WalManager<W> {
@@ -86,6 +90,7 @@ impl<W: WalBackend> WalManager<W> {
             next_tx_id: 1,
             history: VecDeque::new(),
             broken: false,
+            trace: TraceCollector::new(),
         }
     }
 
@@ -112,6 +117,13 @@ impl<W: WalBackend> WalManager<W> {
         }
         self.next_lsn = lsn.saturating_add(1);
         self.last_appended_lsn = lsn;
+        self.trace.record_with(|| TraceEvent::WalAppend {
+            lsn,
+            tx_id,
+            record_type: record_type.name().to_owned(),
+            page_id,
+            payload_len: payload.len(),
+        });
         if record_type == WalRecordType::Begin {
             self.next_tx_id = self.next_tx_id.max(tx_id.saturating_add(1));
         }
@@ -145,10 +157,28 @@ impl<W: WalBackend> WalManager<W> {
     pub fn sync(&mut self) -> Result<()> {
         self.backend.sync()?;
         self.last_synced_lsn = self.last_appended_lsn;
+        let up_to_lsn = self.last_synced_lsn;
+        self.trace.record_with(|| TraceEvent::WalSync { up_to_lsn });
         for entry in &mut self.history {
             entry.summary.synced |= entry.summary.crc_valid && !entry.summary.checkpointed;
         }
         Ok(())
+    }
+
+    /// Reports appends and syncs to `trace`.
+    pub(crate) fn set_trace(&mut self, trace: TraceCollector) {
+        self.trace = trace;
+    }
+
+    /// Where recovery reports to.
+    pub(super) fn trace(&self) -> &TraceCollector {
+        &self.trace
+    }
+
+    /// Forgets what recovery is about to read again from the log.
+    pub(crate) fn prepare_recovery(&mut self) {
+        self.history.retain(|e| e.summary.checkpointed);
+        self.broken = false;
     }
 
     /// Discards everything from byte `len` on.
