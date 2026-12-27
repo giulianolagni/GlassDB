@@ -1,0 +1,60 @@
+//! Error type shared by every engine module.
+
+use crate::storage::PageId;
+
+/// Every failure the engine can report.
+#[derive(Debug, thiserror::Error)]
+pub enum GlassError {
+    /// An underlying I/O operation failed. Stored as text so that the error
+    /// type stays platform independent.
+    #[error("I/O error: {0}")]
+    Io(String),
+    /// The page does not exist in the storage.
+    #[error("page {page_id} is out of bounds (page count: {page_count})")]
+    PageOutOfBounds { page_id: PageId, page_count: u32 },
+    /// Page 0 does not start with the GlassDB magic bytes.
+    #[error("invalid magic bytes: not a GlassDB database")]
+    InvalidMagic,
+    /// The database was written with an unknown format version.
+    #[error("unsupported format version {0}")]
+    UnsupportedVersion(u16),
+    /// The database declares a page size other than 4096.
+    #[error("invalid page size {0}")]
+    InvalidPageSize(u16),
+    /// No frame can be evicted because all of them are pinned.
+    #[error("buffer pool is full: all frames are pinned")]
+    BufferPoolFull,
+    /// Unpin requested for a resident page whose pin count is already zero.
+    #[error("page {0} is not pinned")]
+    PageNotPinned(PageId),
+    /// The page is not resident in the buffer pool.
+    #[error("page {0} is not in the buffer pool")]
+    PageNotInPool(PageId),
+    /// The operation requires an unpinned page.
+    #[error("page {0} is pinned")]
+    PagePinned(PageId),
+    /// Page 0 belongs to the database header and is managed only by the pager.
+    #[error("page 0 is reserved for the database header")]
+    HeaderPageAccess,
+    /// The page cannot be released (it is page 0 or already free).
+    #[error("cannot free page {page_id}: {reason}")]
+    InvalidFree {
+        page_id: PageId,
+        reason: &'static str,
+    },
+    /// A configuration value is outside its accepted range.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+    /// Persisted data is inconsistent.
+    #[error("corrupt database: {0}")]
+    CorruptPage(String),
+}
+
+impl From<std::io::Error> for GlassError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// Result alias used across the engine.
+pub type Result<T> = std::result::Result<T, GlassError>;

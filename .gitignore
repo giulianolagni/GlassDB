@@ -20,6 +20,10 @@ pkg/
 playwright-report/
 test-results/
 
+# Local Claude Code & automation logs
+.claude/settings.local.json
+.logs/
+
 # OS
 .DS_Store
 Thumbs.db
