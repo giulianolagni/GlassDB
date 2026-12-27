@@ -10,6 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use super::backend::WalBackend;
 use super::frame::{WalFrame, WalRecordType};
 use super::manager::WalManager;
@@ -19,7 +21,7 @@ use crate::storage::{PageData, PageId, StorageBackend, PAGE_SIZE};
 use crate::trace::TraceEvent;
 
 /// What recovery did while opening a database.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     /// Committed transactions whose pages were reapplied.
     pub replayed_txs: Vec<u64>,

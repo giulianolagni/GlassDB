@@ -45,14 +45,14 @@ dependencies = [
 
 [[package]]
 name = "glassdb-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glassdb-engine",
 ]
 
 [[package]]
 name = "glassdb-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "rand",
@@ -63,9 +63,11 @@ dependencies = [
 
 [[package]]
 name = "glassdb-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "glassdb-engine",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
 ]
 
