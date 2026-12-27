@@ -3,6 +3,7 @@
 [![CI](https://github.com/giulianolagni/GlassDB/actions/workflows/ci.yml/badge.svg)](https://github.com/giulianolagni/GlassDB/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/giulianolagni/GlassDB)](https://github.com/giulianolagni/GlassDB/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/giulianochiochetta)
 
 A database engine written from scratch in Rust, with a native CLI and a WebAssembly X-Ray visualizer that shows every page, split and log record as it happens.
 
