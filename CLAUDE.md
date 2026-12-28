@@ -38,6 +38,23 @@ npm run test:e2e
 - `scripts/check.sh` passes, and so do the E2E tests if the change affects `web/` or `crates/wasm`.
 - New behavior has a test. If it involves writes, add a case to `wal/crash_tests.rs`, because only a simulated crash reveals durability bugs.
 - `CHANGELOG.md` describes what changes for users.
-- The work is on a branch with a PR, using Conventional Commits.
+- The change is delivered as described under Autonomous delivery.
 
-Pushing to `main`, tags, releases and merges are left to the maintainer: `main` publishes the site, and a `v*.*.*` tag publishes binaries that cannot be recalled once downloaded.
+## Git and commits
+
+- Write commit messages, PR titles and descriptions, and documentation in **English**, using **Conventional Commits** (`feat:`, `fix:`, `chore:`, `ci:`, `docs:`, `refactor:`, `test:`).
+- This applies going forward: never rewrite existing history to translate old commits.
+- Never add `Co-Authored-By` trailers or AI tool footers.
+
+## Autonomous delivery
+
+Complete tasks end-to-end on a feature branch:
+
+1. Run the local checks, commit and push the branch.
+2. Open a PR (`gh pr create`) and wait for CI (`gh pr checks --watch`).
+3. Merge once CI is green (`gh pr merge --merge --delete-branch`).
+4. Sync local `main` (`git switch main && git pull origin main`).
+
+Do not hand the user a list of `!` shell commands for routine git, PR, merge or release steps that `.claude/settings.json` allows. Stop and ask only when CI still fails after fix attempts, a destructive operation is genuinely needed, or an explicit safety rule blocks the action.
+
+Never push directly to `main` or push tags. Merging to `main` publishes the site, and a `v*.*.*` tag publishes binaries that cannot be recalled once downloaded, so create a release only when the task asks for one.
