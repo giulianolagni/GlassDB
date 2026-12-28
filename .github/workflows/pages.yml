@@ -1,9 +1,12 @@
 name: Deploy X-Ray to GitHub Pages
 
+# Runs only after CI finishes on main. There is no manual trigger, because it
+# would skip that gate; to redeploy, re-run the latest run of this workflow.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,11 +20,16 @@ concurrency:
 jobs:
   build:
     name: Build WASM and web
+    # `event == 'push'` keeps out a fork's PR whose branch is also named main.
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The commit CI tested, not whatever main points to by now.
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
