@@ -1,67 +1,41 @@
-# CLAUDE.md — GlassDB
+# GlassDB
 
-## Visão Geral
-GlassDB é um motor de banco de dados escrito do zero em Rust com instrumentação de telemetria em tempo real, compilado para CLI nativo e WebAssembly (Raio-X interativo no navegador).
-
-## Arquitetura do Workspace
-- `crates/engine`: motor independente de plataforma (100% compatível com `wasm32-unknown-unknown`). Toda I/O passa por duas traits: `StorageBackend` (páginas do `.db`) e `WalBackend` (log). Os backends de memória existem em todos os alvos; `FileBackend` e `FileWalBackend` também ficam aqui, atrás de `cfg(not(target_arch = "wasm32"))`, e usam `File::sync_all()` (`fsync` real).
-- `crates/cli`: REPL nativo (binário `glassdb`) sobre os backends de arquivo do engine; o log fica em `<db>.wal`.
-- `crates/wasm`: camada fina com `wasm-bindgen` expondo comandos SQL, simulação de crash, recovery e inspeção de páginas/WAL/árvore em JSON.
-- `web`: frontend React + TypeScript + Vite + Tailwind CSS em modo escuro minimalista.
-
-Formatos detalhados, caminho de escrita, recovery e telemetria: ver `ARCHITECTURE.md`.
+Motor de banco de dados em Rust, com CLI nativo e uma versão WebAssembly que alimenta o Raio-X no navegador. Formatos, caminho de escrita, recovery e telemetria estão em `ARCHITECTURE.md`; leia a seção correspondente antes de mexer nessas áreas.
 
 ## Comandos
+
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
-wasm-pack build crates/wasm --target web --release   # antes de qualquer comando em web/
+bash scripts/check.sh              # fmt, clippy, testes, WASM release e build web; a CI roda o mesmo script
 
-cd web
-npm ci
-npm run dev
-npm run build      # inclui tsc --noEmit
-npm run test:e2e   # Playwright, sobre o build de produção
+cargo test -p glassdb-engine wal   # só um grupo de testes
+wasm-pack build crates/wasm --target web --release   # antes de qualquer comando em web/, que importa o pacote gerado
 ```
-Gate completo (PowerShell): `scripts/check-gate.ps1 -WasmRelease -IncludeWeb -IncludeE2E`.
 
-## Contrato Binário (Imutável)
-- **Endianness:** Little-Endian em todos os inteiros persistidos.
-- **Tamanho fixo de página:** `4096` bytes (`PAGE_SIZE = 4096`).
-- **Página 0 (Database Header):**
-  - `[0..8]` Magic bytes: `b"GLASSDB\0"`
-  - `[8..10]` Versão do formato: `u16` (`1`)
-  - `[10..12]` Tamanho da página: `u16` (`4096`)
-  - `[12..16]` `root_page_id`: `u32` (`0` se vazia)
-  - `[16..20]` `page_count`: `u32`
-  - `[20..24]` `freelist_head`: `u32` (`0` se vazia)
-  - `[24..28]` `max_keys_per_node`: `u32` (configurável; modo didático = 3 ou 4, modo nativo = capacidade máxima da página)
-  - `[28..36]` `last_checkpoint_lsn`: `u64`
-  - `[36..4096]` Schema/catálogo serializado + espaço reservado zerado.
-- **Header comum das Páginas B+Tree (`[0..16]`):**
-  - `[0]` `page_type`: `u8` (`1` = Internal, `2` = Leaf, `3` = Free)
-  - `[1]` `flags`: `u8`
-  - `[2..4]` `num_keys`: `u16`
-  - `[4..8]` `parent_page_id`: `u32` (`0` para raiz)
-  - `[8..12]` `next_leaf_page_id`: `u32` (usado em Leaf para range scan; `0` se última)
-  - `[12..16]` `free_space_offset`: `u32`
-- **Frames do WAL (sequencial):**
-  - `lsn: u64` | `tx_id: u64` | `record_type: u8` (`1=BEGIN, 2=PAGE_WRITE, 3=COMMIT, 4=ROLLBACK, 5=CHECKPOINT`) | `page_id: u32` | `payload_len: u32` | `payload: [u8]` | `crc32: u32` (calculado sobre todos os campos anteriores do frame).
-- **Regra WAL (Write-Ahead Logging):**
-  - Nenhuma página `dirty` pode ser gravada no arquivo `.db` antes de seu frame WAL estar persistido via `sync()`.
-- **NO-STEAL, redo-only:** páginas não commitadas ficam só na memória da transação (`overlay.rs`) e só entram no buffer pool compartilhado após o `sync()` do `COMMIT`. Não há undo.
+Os testes E2E ficam fora do `check.sh` por serem mais lentos, mas a CI os exige. Eles usam o build de produção, então rode o `check.sh` antes:
 
-## Restrições Técnicas
-- **Proibido** em `crates/engine`: qualquer crate de banco de dados, B-Tree pronta ou parser SQL externo.
-- **Zero warnings:** `cargo clippy --all-targets -- -D warnings` deve passar limpo.
-- **Sem `unwrap()` em código de produção:** usar `Result<T, GlassError>` com erros descritivos.
-- **Modo Didático vs Nativo:** `DbConfig` sempre aceita `max_keys_per_node` e `buffer_pool_capacity` para facilitar visualização de *splits* e *evictions* na web sem quebrar a realidade dos blocos de 4096 bytes. `max_keys_per_node` tem mínimo 2 e padrão nativo 339 (`MAX_INTERNAL_KEYS`); o valor gravado na criação do banco prevalece ao reabrir.
+```sh
+cd web
+npx playwright install chromium    # só na primeira vez
+npm run test:e2e
+```
 
-## Diretrizes de UI (`web/`)
-- Visual **dark mode minimalista e técnico** (fundo grafite/carvão, contraste alto, fontes monoespaçadas para hex/SQL/LSN, sem neon exagerado ou poluição visual).
-- Todos os estados exibidos (árvore, buffer pool LRU, hex da página, timeline WAL) vêm exclusivamente de `inspectState()` (`inspect_state` em Rust) e `TraceEvent` gerados pelo motor WASM.
+## Decisões que o código não explica
 
-## Padrões de Git
-- Conventional Commits em inglês ou português consistente (`feat(engine): ...`, `test(wal): ...`, `feat(web): ...`).
-- Nunca commitar arquivos `target/`, `node_modules/`, `pkg/` gerados ou arquivos `.db` temporários.
+- **O formato binário está congelado na versão 1** (`ARCHITECTURE.md`, seções 2 e 3). Mudar offset, tamanho, endianness ou tipo de registro faz bancos já criados deixarem de abrir. Se um teste de layout falhar, corrija o código, não o teste: ajustar os dois juntos deixa a CI verde com um formato incompatível. Uma mudança de formato precisa ser combinada antes.
+- **Uma página `dirty` só vai para o `.db` depois do `sync()` do seu frame no WAL.** Sem isso, uma queda de energia deixa no arquivo uma mudança que o recovery não sabe refazer.
+- **O log é NO-STEAL e só de redo.** Páginas não commitadas ficam na memória da transação (`overlay.rs`) até o `sync()` do `COMMIT`. Não existe undo, então uma página que vazasse antes disso não poderia ser desfeita.
+- **O `engine` compila para `wasm32-unknown-unknown` e faz toda I/O por `StorageBackend` e `WalBackend`.** O navegador roda o mesmo motor; acesso direto a arquivo quebra essa versão e escapa da simulação de falhas.
+- **O `engine` não usa crates de banco, de B-Tree ou de parser SQL.** Escrever essas partes do zero é o propósito do projeto.
+- **`DbConfig` sempre aceita `max_keys_per_node` e `buffer_pool_capacity`.** Valores pequenos deixam splits e evictions visíveis na web sem alterar as páginas de 4096 bytes. O `max_keys_per_node` gravado na criação prevalece ao reabrir, porque a árvore em disco já segue esse limite.
+- **Código de produção devolve `Result<T, GlassError>` em vez de usar `unwrap()`.** Um panic no WASM derruba a sessão do navegador.
+- **A UI só mostra o que vem de `inspectState()` e dos `TraceEvent`.** O Raio-X existe para mostrar o motor real; um estado calculado no frontend poderia divergir dele sem ninguém notar.
+- **O visual é escuro, técnico e discreto**, com fonte monoespaçada para hex, SQL e LSN, porque a tela já é densa em dados.
+
+## Quando uma tarefa está pronta
+
+- `scripts/check.sh` passa, e os E2E também se a mudança afeta `web/` ou `crates/wasm`.
+- Comportamento novo tem teste. Se envolve escrita, inclui um caso em `wal/crash_tests.rs`, porque só uma queda simulada revela erro de durabilidade.
+- `CHANGELOG.md` descreve o que muda para quem usa.
+- O trabalho está em uma branch com PR, com commits no padrão Conventional Commits.
+
+Push na `main`, tags, releases e merge ficam com o mantenedor: a `main` publica o site e uma tag `v*.*.*` publica binários, que não dá para recolher depois de baixados.
