@@ -1,41 +1,43 @@
 # GlassDB
 
-Motor de banco de dados em Rust, com CLI nativo e uma versão WebAssembly que alimenta o Raio-X no navegador. Formatos, caminho de escrita, recovery e telemetria estão em `ARCHITECTURE.md`; leia a seção correspondente antes de mexer nessas áreas.
+A database engine in Rust, with a native CLI and a WebAssembly build that powers the X-Ray view in the browser. `ARCHITECTURE.md` covers the file formats, write path, recovery and telemetry; read the matching section before changing any of them.
 
-## Comandos
+## Commands
 
 ```sh
-bash scripts/check.sh              # fmt, clippy, testes, WASM release e build web; a CI roda o mesmo script
+bash scripts/check.sh              # fmt, clippy, tests, release WASM and web build; CI runs the same script
 
-cargo test -p glassdb-engine wal   # só um grupo de testes
-wasm-pack build crates/wasm --target web --release   # antes de qualquer comando em web/, que importa o pacote gerado
+cargo test -p glassdb-engine wal   # a single group of tests
+wasm-pack build crates/wasm --target web --release   # before any command in web/, which imports the generated package
 ```
 
-Os testes E2E ficam fora do `check.sh` por serem mais lentos, mas a CI os exige. Eles usam o build de produção, então rode o `check.sh` antes:
+On Windows, run the scripts from Git Bash.
+
+The E2E tests are slower, so `check.sh` leaves them out, but CI requires them. They use the production build, so run `check.sh` first:
 
 ```sh
 cd web
-npx playwright install chromium    # só na primeira vez
+npx playwright install chromium    # first time only
 npm run test:e2e
 ```
 
-## Decisões que o código não explica
+## Decisions the code does not explain
 
-- **O formato binário está congelado na versão 1** (`ARCHITECTURE.md`, seções 2 e 3). Mudar offset, tamanho, endianness ou tipo de registro faz bancos já criados deixarem de abrir. Se um teste de layout falhar, corrija o código, não o teste: ajustar os dois juntos deixa a CI verde com um formato incompatível. Uma mudança de formato precisa ser combinada antes.
-- **Uma página `dirty` só vai para o `.db` depois do `sync()` do seu frame no WAL.** Sem isso, uma queda de energia deixa no arquivo uma mudança que o recovery não sabe refazer.
-- **O log é NO-STEAL e só de redo.** Páginas não commitadas ficam na memória da transação (`overlay.rs`) até o `sync()` do `COMMIT`. Não existe undo, então uma página que vazasse antes disso não poderia ser desfeita.
-- **O `engine` compila para `wasm32-unknown-unknown` e faz toda I/O por `StorageBackend` e `WalBackend`.** O navegador roda o mesmo motor; acesso direto a arquivo quebra essa versão e escapa da simulação de falhas.
-- **O `engine` não usa crates de banco, de B-Tree ou de parser SQL.** Escrever essas partes do zero é o propósito do projeto.
-- **`DbConfig` sempre aceita `max_keys_per_node` e `buffer_pool_capacity`.** Valores pequenos deixam splits e evictions visíveis na web sem alterar as páginas de 4096 bytes. O `max_keys_per_node` gravado na criação prevalece ao reabrir, porque a árvore em disco já segue esse limite.
-- **Código de produção devolve `Result<T, GlassError>` em vez de usar `unwrap()`.** Um panic no WASM derruba a sessão do navegador.
-- **A UI só mostra o que vem de `inspectState()` e dos `TraceEvent`.** O Raio-X existe para mostrar o motor real; um estado calculado no frontend poderia divergir dele sem ninguém notar.
-- **O visual é escuro, técnico e discreto**, com fonte monoespaçada para hex, SQL e LSN, porque a tela já é densa em dados.
+- **The binary format is frozen at version 1** (`ARCHITECTURE.md`, sections 2 and 3). Changing an offset, size, endianness or record type stops existing databases from opening. If a layout test fails, fix the code, not the test: changing both together leaves CI green with an incompatible format. Agree on any format change with the maintainer first.
+- **A `dirty` page reaches the `.db` file only after its WAL frame has been through `sync()`.** Otherwise a power loss leaves a change in the file that recovery cannot redo.
+- **The log is NO-STEAL and redo-only.** Uncommitted pages stay in the transaction's memory (`overlay.rs`) until the `sync()` of the `COMMIT`. There is no undo, so a page that leaked earlier could not be rolled back.
+- **`engine` compiles to `wasm32-unknown-unknown` and does all I/O through `StorageBackend` and `WalBackend`.** The browser runs the same engine; direct file access breaks that build and bypasses fault injection.
+- **`engine` uses no database, B-Tree or SQL parser crates.** Writing those parts from scratch is the point of the project.
+- **`DbConfig` always accepts `max_keys_per_node` and `buffer_pool_capacity`.** Small values make splits and evictions visible on the web without changing the 4096-byte pages. The `max_keys_per_node` stored at creation wins on reopen, because the tree on disk already follows that limit.
+- **Production code returns `Result<T, GlassError>` instead of calling `unwrap()`.** A panic in WASM kills the browser session.
+- **The UI shows only what comes from `inspectState()` and `TraceEvent`.** The X-Ray exists to show the real engine; state computed in the frontend could drift from it unnoticed.
+- **The look is dark, technical and restrained**, with a monospace font for hex, SQL and LSNs, because the screen is already dense with data.
 
-## Quando uma tarefa está pronta
+## When a task is done
 
-- `scripts/check.sh` passa, e os E2E também se a mudança afeta `web/` ou `crates/wasm`.
-- Comportamento novo tem teste. Se envolve escrita, inclui um caso em `wal/crash_tests.rs`, porque só uma queda simulada revela erro de durabilidade.
-- `CHANGELOG.md` descreve o que muda para quem usa.
-- O trabalho está em uma branch com PR, com commits no padrão Conventional Commits.
+- `scripts/check.sh` passes, and so do the E2E tests if the change affects `web/` or `crates/wasm`.
+- New behavior has a test. If it involves writes, add a case to `wal/crash_tests.rs`, because only a simulated crash reveals durability bugs.
+- `CHANGELOG.md` describes what changes for users.
+- The work is on a branch with a PR, using Conventional Commits.
 
-Push na `main`, tags, releases e merge ficam com o mantenedor: a `main` publica o site e uma tag `v*.*.*` publica binários, que não dá para recolher depois de baixados.
+Pushing to `main`, tags, releases and merges are left to the maintainer: `main` publishes the site, and a `v*.*.*` tag publishes binaries that cannot be recalled once downloaded.
