@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -28,22 +27,10 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --workspace
-
       - name: Install wasm-pack
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack@0.15.2
-
-      - name: Build WASM package
-        run: wasm-pack build crates/wasm --target web
 
       - uses: actions/setup-node@v7
         with:
@@ -51,18 +38,8 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Install web dependencies
-        working-directory: web
-        run: npm ci
-
-      - name: Type check
-        working-directory: web
-        run: npx tsc --noEmit
-
-      - name: Build web app
-        working-directory: web
-        run: npm run build
-
+      - name: Checks
+        run: bash scripts/check.sh
 
       - name: Install Playwright Chromium
         working-directory: web

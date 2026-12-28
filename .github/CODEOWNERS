@@ -1,0 +1,23 @@
+# What runs, publishes or judges the code
+/.github/                            @giulianolagni
+/.claude/                            @giulianolagni
+/scripts/check.sh                    @giulianolagni
+/CLAUDE.md                           @giulianolagni
+/REVIEW.md                           @giulianolagni
+
+# Dependencies and build configuration
+Cargo.toml                           @giulianolagni
+/Cargo.lock                          @giulianolagni
+/web/package.json                    @giulianolagni
+/web/package-lock.json               @giulianolagni
+/web/*.config.ts                     @giulianolagni
+
+# On-disk format and durability
+/crates/engine/src/wal/              @giulianolagni
+/crates/engine/src/btree/node.rs     @giulianolagni
+/crates/engine/src/buffer_pool.rs    @giulianolagni
+/crates/engine/src/catalog.rs        @giulianolagni
+/crates/engine/src/db.rs             @giulianolagni
+/crates/engine/src/overlay.rs        @giulianolagni
+/crates/engine/src/pager.rs          @giulianolagni
+/crates/engine/src/storage.rs        @giulianolagni
